@@ -3,6 +3,8 @@
 //! Provider adapters receive complete UTF-8 frames. Socket chunk boundaries
 //! are never treated as character or event boundaries.
 
+use std::borrow::Cow;
+
 use token_station_protocol::{ErrorCode, ErrorEnvelope};
 
 pub(crate) const MAX_SSE_FRAME_BYTES: usize = 1024 * 1024;
@@ -74,6 +76,24 @@ impl SseFrameDecoder {
     }
 }
 
+/// Assemble the data fields of one complete SSE event.
+pub(crate) fn event_data(frame: &str) -> Option<Cow<'_, str>> {
+    let mut lines = frame
+        .lines()
+        .filter_map(|line| {
+            line.strip_prefix("data:")
+                .or_else(|| (line == "data").then_some(""))
+        })
+        .map(|line| line.strip_prefix(' ').unwrap_or(line));
+    let mut payload = Cow::Borrowed(lines.next()?);
+    for line in lines {
+        let joined = payload.to_mut();
+        joined.push('\n');
+        joined.push_str(line);
+    }
+    Some(payload)
+}
+
 fn frame_too_large() -> ErrorEnvelope {
     ErrorEnvelope::new(
         ErrorCode::ProviderProtocolError,
@@ -84,8 +104,19 @@ fn frame_too_large() -> ErrorEnvelope {
 
 #[cfg(test)]
 mod tests {
-    use super::{MAX_SSE_FRAME_BYTES, SseFrameDecoder};
+    use super::{MAX_SSE_FRAME_BYTES, SseFrameDecoder, event_data};
     use token_station_protocol::ErrorCode;
+
+    #[test]
+    fn event_data_joins_only_data_fields_and_removes_one_space() {
+        assert_eq!(
+            event_data(": ignored\r\nevent: response.completed\r\ndata:  one\r\nid: 7\r\ndata\r\ndata:two\r\n\r\n")
+                .as_deref(),
+            Some(" one\n\ntwo")
+        );
+        assert!(event_data(": keepalive\n\n").is_none());
+        assert_eq!(event_data("data:\n\n").as_deref(), Some(""));
+    }
 
     #[test]
     fn lf_crlf_and_multiple_frames_are_canonicalized() {

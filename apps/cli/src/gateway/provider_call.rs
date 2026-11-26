@@ -771,6 +771,7 @@ impl Gateway {
             if ctx.is_cancelled() {
                 if let Some(envelope) = Self::lifecycle_cancellation(ctx) {
                     return Self::terminate_stream(
+                        ctx,
                         agent,
                         render_context,
                         emit,
@@ -789,6 +790,7 @@ impl Gateway {
                 Ok(0) => {
                     if let Err(envelope) = decoder.finish() {
                         return Self::terminate_stream(
+                            ctx,
                             agent,
                             render_context,
                             emit,
@@ -801,6 +803,7 @@ impl Gateway {
                         Ok(events) => events,
                         Err(envelope) => {
                             return Self::terminate_stream(
+                                ctx,
                                 agent,
                                 render_context,
                                 emit,
@@ -825,6 +828,7 @@ impl Gateway {
                         _ => None,
                     }) {
                         return Self::terminate_stream(
+                            ctx,
                             agent,
                             render_context,
                             emit,
@@ -835,6 +839,7 @@ impl Gateway {
                     }
                     if Self::terminal_without_delivery(&events, delivered) {
                         return Self::terminate_stream(
+                            ctx,
                             agent,
                             render_context,
                             emit,
@@ -849,6 +854,7 @@ impl Gateway {
                             Ok(chunk) => chunk,
                             Err(envelope) => {
                                 return Self::terminate_stream(
+                                    ctx,
                                     agent,
                                     render_context,
                                     emit,
@@ -883,6 +889,7 @@ impl Gateway {
                         return Ok(StreamOutcome::Complete);
                     }
                     return Self::terminate_stream(
+                        ctx,
                         agent,
                         render_context,
                         emit,
@@ -900,6 +907,7 @@ impl Gateway {
                     if ctx.is_cancelled() {
                         if let Some(envelope) = Self::lifecycle_cancellation(ctx) {
                             return Self::terminate_stream(
+                                ctx,
                                 agent,
                                 render_context,
                                 emit,
@@ -933,6 +941,7 @@ impl Gateway {
                             },
                         );
                     return Self::terminate_stream(
+                        ctx,
                         agent,
                         render_context,
                         emit,
@@ -948,6 +957,7 @@ impl Gateway {
                 Ok(frames) => frames,
                 Err(envelope) => {
                     return Self::terminate_stream(
+                        ctx,
                         agent,
                         render_context,
                         emit,
@@ -963,6 +973,7 @@ impl Gateway {
                     Ok(events) => events,
                     Err(envelope) => {
                         return Self::terminate_stream(
+                            ctx,
                             agent,
                             render_context,
                             emit,
@@ -987,6 +998,7 @@ impl Gateway {
                     _ => None,
                 }) {
                     return Self::terminate_stream(
+                        ctx,
                         agent,
                         render_context,
                         emit,
@@ -998,6 +1010,7 @@ impl Gateway {
 
                 if Self::terminal_without_delivery(&events, delivered) {
                     return Self::terminate_stream(
+                        ctx,
                         agent,
                         render_context,
                         emit,
@@ -1013,6 +1026,7 @@ impl Gateway {
                         Ok(chunk) => chunk,
                         Err(envelope) => {
                             return Self::terminate_stream(
+                                ctx,
                                 agent,
                                 render_context,
                                 emit,
@@ -1089,6 +1103,7 @@ impl Gateway {
     }
 
     fn terminate_stream(
+        ctx: &RequestContext,
         agent: &LoadedAgent,
         render_context: &Value,
         emit: &mut dyn FnMut(Reply) -> bool,
@@ -1103,6 +1118,7 @@ impl Gateway {
         sanitize_attempt_error_for_render(&mut envelope);
         record.error_code = Some(envelope.code);
         let rendered = Self::render_stream_error(agent, &envelope, render_context);
+        ctx.note_rendered_stream_failure(envelope.code);
         if !emit(Reply::Chunk(rendered)) {
             Self::clear_stream_state(agent, render_context);
             return Ok(StreamOutcome::ClientCancelled);

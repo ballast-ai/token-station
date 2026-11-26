@@ -10497,15 +10497,19 @@ fn spawn_verifying_proxy(
     (proxy, state, id)
 }
 
-fn assert_verified(state: &server::AppState, scope: &str, id: u64, deadline: Instant) {
+fn verification_status(
+    state: &server::AppState,
+    scope: &str,
+    id: u64,
+    deadline: Instant,
+) -> token_station_cli::agent_verification::AgentVerificationStatus {
     use token_station_cli::agent_verification::AgentVerificationStatus as Status;
 
     let tracker = state.agent_verification().unwrap();
     loop {
         let status = tracker.status(scope, id, Instant::now());
         if status != Status::Waiting {
-            assert!(matches!(status, Status::Succeeded { .. }), "{status:?}");
-            return;
+            return status;
         }
         assert!(
             Instant::now() < deadline,
@@ -10513,6 +10517,13 @@ fn assert_verified(state: &server::AppState, scope: &str, id: u64, deadline: Ins
         );
         std::thread::sleep(Duration::from_millis(10));
     }
+}
+
+fn assert_verified(state: &server::AppState, scope: &str, id: u64, deadline: Instant) {
+    use token_station_cli::agent_verification::AgentVerificationStatus as Status;
+
+    let status = verification_status(state, scope, id, deadline);
+    assert!(matches!(status, Status::Succeeded { .. }), "{status:?}");
 }
 
 #[test]
@@ -10653,6 +10664,104 @@ fn native_codex_verifies_the_first_delivered_terminal_only() {
             );
             std::thread::sleep(Duration::from_millis(10));
         }
+    }
+    std::fs::remove_file(key).ok();
+}
+
+#[test]
+fn native_codex_verification_uses_the_whole_sse_event() {
+    use token_station_cli::agent_verification::AgentVerificationStatus as Status;
+
+    let response = json!({
+        "status":"completed",
+        "output":[{"type":"message","content":[{"type":"output_text","text":"ok"}]}]
+    });
+    let event = json!({"type":"response.completed","response":response});
+    let key = key_file("multiline-verification", "sk-test-only");
+    let turn = json!({
+        "model":"auto", "input":"Reply with ok.",
+        "tools":[{"type":"web_search"}], "stream":true
+    });
+    for (wire, valid) in [
+        (
+            format!(
+                ": keepalive\r\n\r\nevent: response.completed\r\ndata: {{\"type\":\"response.completed\",\r\ndata:\"response\":{response}}}\r\n\r\n"
+            ),
+            true,
+        ),
+        (format!("data: {event}\ndata: invalid tail\n\n"), false),
+    ] {
+        let mock = MockUpstream::start(vec![sse_response(&wire)]);
+        let config = native_responses_config(&mock, &key, false);
+        let (proxy, state, id) = spawn_verifying_proxy(&config, "codex", None);
+        let (status, body) = post_scoped(
+            &proxy,
+            "/agents/codex/v1/responses",
+            &turn,
+            &proxy.virtual_key,
+            false,
+        );
+        assert_eq!(status, 200);
+        assert_eq!(body, wire);
+        let status =
+            verification_status(&state, "codex", id, Instant::now() + Duration::from_secs(3));
+        if valid {
+            assert!(matches!(status, Status::Succeeded { .. }), "{status:?}");
+        } else {
+            assert!(matches!(status, Status::Failed { .. }), "{status:?}");
+        }
+    }
+    std::fs::remove_file(key).ok();
+}
+
+#[test]
+fn translated_stream_truncation_keeps_the_incomplete_verification_reason() {
+    use token_station_cli::agent_verification::{AgentVerificationStatus as Status, Failure};
+    use token_station_cli::config::ApiDialect;
+
+    let partial = "data: {\"id\":\"cut\",\"model\":\"gpt-5.5\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"partial\"}}]}\n\n";
+    let key = key_file("verification-midstream-truncation", "sk-test-only");
+    for (scope, endpoint, request, error_event) in [
+        (
+            "claude-code",
+            "messages",
+            json!({"model":"auto","max_tokens":32,"messages":[{"role":"user","content":"Answer."}],"stream":true}),
+            "\"type\":\"error\"",
+        ),
+        (
+            "codex",
+            "responses",
+            json!({"model":"auto","input":"Answer.","stream":true}),
+            "\"type\":\"response.failed\"",
+        ),
+    ] {
+        let mock = MockUpstream::start(vec![sse_response(partial)]);
+        let mut config = native_responses_config(&mock, &key, false);
+        config.plugins.agents.push("agent-anthropic".to_owned());
+        config
+            .upstreams
+            .get_mut("responses_native")
+            .unwrap()
+            .api_dialect = ApiDialect::Translated;
+        let (proxy, state, id) = spawn_verifying_proxy(&config, scope, None);
+        let (status, body) = post_scoped(
+            &proxy,
+            &format!("/agents/{scope}/v1/{endpoint}"),
+            &request,
+            &proxy.virtual_key,
+            scope == "claude-code",
+        );
+        assert_eq!(status, 200);
+        assert!(body.contains("partial") && body.contains(error_event));
+        let status =
+            verification_status(&state, scope, id, Instant::now() + Duration::from_secs(3));
+        assert_eq!(
+            status,
+            Status::Failed {
+                reason: Failure::Incomplete
+            },
+            "{scope}"
+        );
     }
     std::fs::remove_file(key).ok();
 }

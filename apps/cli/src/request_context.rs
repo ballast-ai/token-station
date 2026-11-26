@@ -11,7 +11,7 @@
 use std::collections::BTreeMap;
 use std::io::{self, Write};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use crate::bodylog::{
@@ -19,7 +19,7 @@ use crate::bodylog::{
     MAX_BODY_BYTES, UpstreamHttpExchange,
 };
 use crate::cancel::{CancelReason, CancelToken};
-use token_station_protocol::{Auth, HttpRequestDescriptor};
+use token_station_protocol::{Auth, ErrorCode, HttpRequestDescriptor};
 
 /// The lifetime and stop conditions of a single in-flight request.
 pub struct RequestContext {
@@ -28,6 +28,7 @@ pub struct RequestContext {
     per_attempt_timeout: Duration,
     upstream_response_limit: Option<u64>,
     terminal_delivered: Option<Arc<AtomicBool>>,
+    rendered_stream_failure: OnceLock<ErrorCode>,
     http_trace: Mutex<Option<HttpTraceCapture>>,
     tool_aliases: Mutex<BTreeMap<String, String>>,
     accounting: Mutex<AttemptAccounting>,
@@ -207,6 +208,7 @@ impl RequestContext {
             per_attempt_timeout: per_attempt,
             upstream_response_limit: None,
             terminal_delivered: None,
+            rendered_stream_failure: OnceLock::new(),
             http_trace: Mutex::new(None),
             tool_aliases: Mutex::new(BTreeMap::new()),
             error_diagnostic: Mutex::new(None),
@@ -263,6 +265,17 @@ impl RequestContext {
 
     pub(crate) fn track_terminal_delivery(&mut self, delivered: Arc<AtomicBool>) {
         self.terminal_delivered = Some(delivered);
+    }
+
+    // A committed translated stream emits one gateway error before returning.
+    pub(crate) fn note_rendered_stream_failure(&self, code: ErrorCode) {
+        if self.terminal_delivered.is_some() {
+            let _ = self.rendered_stream_failure.set(code);
+        }
+    }
+
+    pub(crate) fn rendered_stream_failure(&self) -> Option<ErrorCode> {
+        self.rendered_stream_failure.get().copied()
     }
 
     pub(crate) fn disconnected_after_terminal_delivery(&self) -> bool {

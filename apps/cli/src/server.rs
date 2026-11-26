@@ -888,7 +888,8 @@ async fn chat(State(state): State<AppState>, request: Request<Body>) -> Response
             &mut |reply| {
                 let terminal = evidence
                     .as_mut()
-                    .and_then(|evidence| evidence.observe(&reply));
+                    .and_then(|evidence| evidence.observe(&reply))
+                    .map(|terminal| terminal.with_rendered_failure(ctx.rendered_stream_failure()));
                 runtime.block_on(send_reply(&ctx, &tx, QueuedReply { reply, terminal }))
             },
             |record| {

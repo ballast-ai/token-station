@@ -7,6 +7,8 @@ use serde_json::{Value, value::RawValue};
 use token_station_metrics::{CostKind, RequestRecord, UsageObservation};
 use token_station_protocol::Usage;
 
+use crate::sse::{SseFrameDecoder, event_data};
+
 fn usage_object(body: &Value) -> Option<&Value> {
     body.get("usage")
         .or_else(|| body.get("message")?.get("usage"))
@@ -195,7 +197,7 @@ pub(crate) struct AccountingTap {
     trusted_usd: bool,
     mode: BodyMode,
     json: Vec<u8>,
-    decoder: crate::sse::SseFrameDecoder,
+    decoder: SseFrameDecoder,
 }
 
 impl AccountingTap {
@@ -327,13 +329,8 @@ impl AccountingTap {
             match self.decoder.push(bytes) {
                 Ok(frames) => {
                     for frame in frames {
-                        let data = frame
-                            .lines()
-                            .filter_map(|line| line.strip_prefix("data:"))
-                            .map(|line| line.strip_prefix(' ').unwrap_or(line))
-                            .collect::<Vec<_>>()
-                            .join("\n");
-                        self.parse_event(data.as_bytes());
+                        let data = event_data(&frame);
+                        self.parse_event(data.as_deref().unwrap_or_default().as_bytes());
                     }
                 }
                 Err(_) => self.mode = BodyMode::Abandoned,

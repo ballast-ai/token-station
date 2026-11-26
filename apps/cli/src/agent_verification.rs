@@ -11,7 +11,7 @@ use token_station_metrics::RequestRecord;
 use token_station_protocol::{ErrorCode, StreamOutcome};
 
 use crate::gateway::Reply;
-use crate::sse::{MAX_SSE_FRAME_BYTES, SseFrameDecoder};
+use crate::sse::{MAX_SSE_FRAME_BYTES, SseFrameDecoder, event_data};
 
 const OBSERVATION_WINDOW: Duration = Duration::from_mins(1);
 static NEXT_OBSERVATION: AtomicU64 = AtomicU64::new(1);
@@ -249,6 +249,15 @@ pub(crate) enum TerminalEvidence {
     GatewayFailure,
 }
 
+impl TerminalEvidence {
+    pub(crate) fn with_rendered_failure(self, code: Option<ErrorCode>) -> Self {
+        match (self, code) {
+            (Self::Failed(_), Some(code)) => Self::Failed(failure_for_code(code)),
+            _ => self,
+        }
+    }
+}
+
 pub(crate) struct ReplyEvidence {
     scope: Scope,
     frames: Option<SseFrameDecoder>,
@@ -353,11 +362,11 @@ impl ReplyEvidence {
     }
 
     fn event(&mut self, frame: &str) -> Option<TerminalEvidence> {
-        let payload = frame.lines().find_map(|line| line.strip_prefix("data:"))?;
-        if payload.trim() == "[DONE]" {
+        let payload = event_data(frame)?;
+        if matches!(payload.trim(), "" | "[DONE]") {
             return None;
         }
-        let Ok(event) = serde_json::from_str::<Value>(payload) else {
+        let Ok(event) = serde_json::from_str::<Value>(&payload) else {
             self.state = ReplyState::Invalid;
             return None;
         };
@@ -573,24 +582,28 @@ fn record_failure(record: &RequestRecord) -> Failure {
         {
             Failure::Route
         } else {
-            match code {
-                ErrorCode::Auth => Failure::ProviderAuthentication,
-                ErrorCode::PaymentRequired => Failure::Payment,
-                ErrorCode::RateLimit | ErrorCode::Capacity => Failure::Busy,
-                ErrorCode::ProviderProtocolError => Failure::ProviderProtocol,
-                ErrorCode::UpstreamUnavailable => Failure::ProviderUnavailable,
-                ErrorCode::TransportTruncated => Failure::Incomplete,
-                ErrorCode::Timeout => Failure::Timeout,
-                ErrorCode::InvalidRequest
-                | ErrorCode::Capability
-                | ErrorCode::ContentPolicy
-                | ErrorCode::ContextLength => Failure::RequestRejected,
-                ErrorCode::Internal => Failure::Internal,
-            }
+            failure_for_code(code)
         };
         return reason;
     }
     Failure::Incomplete
+}
+
+fn failure_for_code(code: ErrorCode) -> Failure {
+    match code {
+        ErrorCode::Auth => Failure::ProviderAuthentication,
+        ErrorCode::PaymentRequired => Failure::Payment,
+        ErrorCode::RateLimit | ErrorCode::Capacity => Failure::Busy,
+        ErrorCode::ProviderProtocolError => Failure::ProviderProtocol,
+        ErrorCode::UpstreamUnavailable => Failure::ProviderUnavailable,
+        ErrorCode::TransportTruncated => Failure::Incomplete,
+        ErrorCode::Timeout => Failure::Timeout,
+        ErrorCode::InvalidRequest
+        | ErrorCode::Capability
+        | ErrorCode::ContentPolicy
+        | ErrorCode::ContextLength => Failure::RequestRejected,
+        ErrorCode::Internal => Failure::Internal,
+    }
 }
 
 fn has_error(document: &Value) -> bool {
