@@ -1,4 +1,4 @@
-import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   beginAgentVerification,
@@ -46,7 +46,10 @@ describe("Agent request verification", () => {
     expect(screen.getByText(/Open a new Codex session/)).toBeInTheDocument();
     vi.mocked(getAgentVerification).mockResolvedValueOnce({ status: "failed", reason: "provider_authentication" });
     await poll();
-    expect(screen.getByText(/supplier|provider/i, { selector: "p" })).toHaveTextContent("The provider rejected its credentials.");
+    const announcement = screen.getByText(/The provider rejected its credentials\./).closest<HTMLElement>("[aria-live='polite']");
+    expect(announcement).not.toBeNull();
+    expect(within(announcement!).getByText("Verification failed")).toBeInTheDocument();
+    expect(within(announcement!).queryByRole("button", { name: "Open Providers" })).not.toBeInTheDocument();
     await click("Open Providers");
     expect(openProviders).toHaveBeenCalledOnce();
     vi.mocked(beginAgentVerification).mockResolvedValueOnce(2);
@@ -55,8 +58,9 @@ describe("Agent request verification", () => {
       status: "succeeded", request_id: "req_test", upstream: "actual-provider", model: "actual-model", used_alternate_target: false,
     });
     await poll();
-    expect(screen.getByText("Request verified")).toBeInTheDocument();
-    expect(screen.getByText("actual-provider / actual-model")).toBeInTheDocument();
+    expect(within(announcement!).getByText("Request verified")).toBeInTheDocument();
+    expect(within(announcement!).getByText("Actual provider and model", { selector: "dt" })).toBeInTheDocument();
+    expect(within(announcement!).getByText("actual-provider / actual-model")).toBeInTheDocument();
     expect(screen.queryByRole("button", { name: "Open Agent routing" })).not.toBeInTheDocument();
     expect(getAgentVerification).toHaveBeenLastCalledWith("codex", 2);
   });

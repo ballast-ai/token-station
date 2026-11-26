@@ -1040,17 +1040,17 @@ export default function AgentRoutePage({
         connected={metadata.agent_id === "cursor" ? cursorStatus?.state === "connected" : installation?.connected === true}
       />
 
-      <section className="agent-connection-detail agent-flat-surface" aria-label={copy("Agent connection details", "Agent 接入详情", "Agent 連線詳情", "Agent 接続詳細")}>
+      <section className="agent-detail-card agent-connection-detail" aria-label={copy("Agent connection details", "Agent 接入详情", "Agent 連線詳情", "Agent 接続詳細")}>
         <dl className="agent-connection-facts">
           <div className="agent-discovered-path-fact">
-            <dt>{copy("Discovered path", "发现路径", "發現路徑", "発見されたパス")}</dt>
+            <dt className="agent-detail-title">{copy("Discovered path", "发现路径", "發現路徑", "発見されたパス")}</dt>
             <dd>
               {discoveredPath ? (
                 <>
                   <TooltipProvider>
                     <Tooltip>
                       <TooltipTrigger asChild>
-                        <code className="agent-discovered-path" tabIndex={0}>
+                        <code className="agent-detail-value agent-discovered-path" tabIndex={0}>
                           {compactDiscoveryPath(discoveredPath)}
                         </code>
                       </TooltipTrigger>
@@ -1078,19 +1078,19 @@ export default function AgentRoutePage({
                   </Button>
                 </>
               ) : (
-                <code>{(agent?.installations.length ?? 0) > 1
+                <span className="agent-detail-help">{(agent?.installations.length ?? 0) > 1
                   ? copy("Choose a version above", "请先选择版本", "請先選擇版本", "まずバージョンを選択してください")
-                  : copy("Not found", "未发现", "未找到", "見つかりません")}</code>
+                  : copy("Not found", "未发现", "未找到", "見つかりません")}</span>
               )}
             </dd>
           </div>
         </dl>
         <div className="agent-connection-change">
-          <div>
-            <h3>{copy("Safe configuration change", "安全修改配置", "安全修改設定", "安全な設定変更")}</h3>
+          <div className="agent-connection-change-heading">
+            <h3 className="agent-detail-title">{copy("Safe configuration change", "安全修改配置", "安全修改設定", "安全な設定変更")}</h3>
             {managed && metadata.agent_id !== "cursor" ? (
               <Button
-                className="agent-review-changes"
+                className="agent-detail-action"
                 variant="outline"
                 size="sm"
                 type="button"
@@ -1101,17 +1101,19 @@ export default function AgentRoutePage({
                 {copy("Review connection changes", "查看接入改动", "查看接入變更", "接続変更を確認")}
               </Button>
             ) : (
-              <p>{copy("Preview first. Back up second. Write only after confirmation.", "先预览，再备份，确认后才写入。", "先預覽，再備份，確認後才寫入。", "先にプレビューし、次にバックアップし、確認後のみ書き込みます。")}</p>
+              <p className="agent-detail-help">{copy("Preview first. Back up second. Write only after confirmation.", "先预览，再备份，确认后才写入。", "先預覽，再備份，確認後才寫入。", "先にプレビューし、次にバックアップし、確認後のみ書き込みます。")}</p>
             )}
           </div>
           <div className="agent-connection-file">
-            <code>{connectionTarget}</code>
+            <code className="agent-detail-value">{connectionTarget}</code>
           </div>
           <div className="agent-backup-location">
             <div>
-              <span>{copy("Encrypted backup directory", "加密备份目录", "加密備份目錄", "暗号化バックアップディレクトリ")}</span>
-              <code>{backupDirectory || copy("Loading…", "正在获取…", "正在取得…", "読み込み中…")}</code>
-              <small className="agent-backup-layout-note">{copy(
+              <span className="agent-detail-label">{copy("Encrypted backup directory", "加密备份目录", "加密備份目錄", "暗号化バックアップディレクトリ")}</span>
+              {backupDirectory
+                ? <code className="agent-detail-value">{backupDirectory}</code>
+                : <span className="agent-detail-help">{copy("Loading…", "正在获取…", "正在取得…", "読み込み中…")}</span>}
+              <small className="agent-detail-help">{copy(
                 "Each Agent has its own folder. File names include the time and Agent ID.",
                 "每个 Agent 一个文件夹，文件名包含时间和 Agent 名称。",
                 "每個 Agent 一個資料夾，檔名包含時間和 Agent 名稱。",
@@ -1146,8 +1148,8 @@ export default function AgentRoutePage({
               </TooltipProvider>
             </div>
           </div>
-          <details className="agent-backup-policy">
-            <summary>{copy("How backup and restore work", "备份与恢复如何工作", "備份與恢復如何運作", "バックアップと復元の仕組み")}</summary>
+          <details className="agent-backup-policy agent-detail-help">
+            <summary className="agent-detail-label">{copy("How backup and restore work", "备份与恢复如何工作", "備份與恢復如何運作", "バックアップと復元の仕組み")}</summary>
             <ol>
               <li>{copy("Show the target file and field-level changes.", "展示目标文件与字段级改动。", "展示目標檔案與欄位級變更。", "対象ファイルとフィールド単位の変更を表示します。")}</li>
               <li>{copy("Create an encrypted local snapshot immediately before writing.", "写入前立即创建本机加密快照。", "寫入前立即建立本機加密快照。", "書き込み直前にローカル暗号化スナップショットを作成します。")}</li>
@@ -1162,11 +1164,13 @@ export default function AgentRoutePage({
           </details>
         </div>
         <div className={`agent-default-route-state ${routeNeedsAttention ? "warning" : ""}`}>
-          <span aria-hidden="true">{routeNeedsAttention ? "!" : <RouteIcon />}</span>
           <div>
-            <strong>{copy("Route preview after connection", "接入后的路由预览", "接入後路由預覽", "接続後のルーティングプレビュー")}</strong>
-            <code>{directTargetLabel ?? copy("Complete global routing before connection", "请先完成全局路由", "完成全域性路由後再進行連線", "グローバルルーティングを完了してから接続してください")}</code>
+            <h3 className="agent-detail-title">{copy("Route preview after connection", "接入后的路由预览", "接入後路由預覽", "接続後のルーティングプレビュー")}</h3>
+            {directTargetLabel
+              ? <code className="agent-detail-value">{directTargetLabel}</code>
+              : <span className="agent-detail-help">{copy("Complete global routing before connection", "请先完成全局路由", "完成全域性路由後再進行連線", "グローバルルーティングを完了してから接続してください")}</span>}
           </div>
+          <span aria-hidden="true">{routeNeedsAttention ? "!" : <RouteIcon />}</span>
         </div>
       </section>
 

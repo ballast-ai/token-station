@@ -738,14 +738,13 @@ describe("retained page theme styles", () => {
     expect(stateRuntimeRules).not.toMatch(/(?:^|;)\s*width:/);
   });
 
-  it("styles the pre-connection route preview as a neutral filled surface", () => {
+  it("keeps the route preview neutral inside the connection details", () => {
     const previewRule = appCss.match(/\.agent-default-route-state\s*\{([^}]*)\}/s)?.[1] ?? "";
     const previewIconRule = appCss.match(/\.agent-default-route-state\s*>\s*span\s*\{([^}]*)\}/s)?.[1] ?? "";
 
-    expect(previewRule).toMatch(/border:\s*0/);
-    expect(previewRule).toMatch(/color:\s*var\(--muted\)/);
-    expect(previewRule).toMatch(/background:\s*var\(--surface\)/);
-    expect(previewIconRule).toMatch(/color:\s*var\(--muted\)/);
+    expect(previewRule).toMatch(/border-block-start:[^;]*var\(--line\)/);
+    expect(previewIconRule).toMatch(/color:\s*var\(--agent-detail-meta\)/);
+    expect(previewRule).not.toMatch(/background:/);
     expect(`${previewRule}\n${previewIconRule}`).not.toMatch(/var\(--signal\)|var\(--success\)/);
   });
 
@@ -949,7 +948,7 @@ describe("retained page theme styles", () => {
       /\.agent-route-hero\.agent-flat-surface\s*\{([^}]*)\}/s,
     )?.[1] ?? "";
     const detailSurfaceRule = appCss.match(
-      /\.agent-connection-detail\s*\{([^}]*)\}/s,
+      /\.agent-detail-card\s*\{([^}]*)\}/s,
     )?.[1] ?? "";
     const identityRule = appCss.match(
       /\.agent-route-hero \.agent-identity\s*\{([^}]*)\}/s,
@@ -957,25 +956,15 @@ describe("retained page theme styles", () => {
     const identityHeadingRule = appCss.match(
       /\.agent-identity-copy h1,[^{]*\.agent-identity-copy h2\s*\{([^}]*)\}/s,
     )?.[1] ?? "";
-    const backupPolicyRule = appCss.match(
-      /\.agent-backup-policy\s*\{([^}]*)\}/s,
-    )?.[1] ?? "";
-    const backupPathRule = appCss.match(
-      /\.agent-backup-location code\s*\{([^}]*)\}/s,
-    )?.[1] ?? "";
     const rescanRule = appCss.match(
       /\.agent-rescan-action\[data-slot="button"\]\s*\{([^}]*)\}/s,
     )?.[1] ?? "";
 
     expect(identitySurfaceRule).toMatch(/flex:\s*0 0 auto/);
-    expect(detailSurfaceRule).toMatch(/gap:\s*8px/);
     expect(detailSurfaceRule).toMatch(/flex:\s*0 0 auto/);
     expect(identityRule).toMatch(/flex:\s*0 0 auto/);
     expect(identityRule).toMatch(/min-width:\s*max-content/);
     expect(identityHeadingRule).toMatch(/white-space:\s*nowrap/);
-    expect(backupPolicyRule).toMatch(/margin-top:\s*12px/);
-    expect(backupPolicyRule).toMatch(/line-height:\s*1\.6/);
-    expect(backupPathRule).toMatch(/line-height:\s*1\.65/);
     expect(rescanRule).toMatch(/border-color:\s*color-mix/);
     expect(rescanRule).toMatch(/color:\s*var\(--muted\)/);
     expect(appCss).toMatch(/\.agent-backup-location-actions\s*\{[^}]*gap:\s*4px/s);

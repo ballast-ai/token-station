@@ -6,9 +6,6 @@
   gap: 2px 8px;
   min-width: 0;
   margin: 0;
-  color: var(--muted);
-  font-size: 11px;
-  line-height: 1.6;
 }
 
 .agent-capability-route > div {
@@ -26,11 +23,14 @@
   display: flex;
   align-items: baseline;
   gap: 8px;
-  color: var(--ink);
-  opacity: 0.8;
+
 }
 
-.agent-capability-target dd > span {
+.agent-capability-target dd > :not([aria-hidden]) {
+  min-width: 0;
+}
+
+.agent-capability-target dd > [aria-hidden="true"] {
   flex-shrink: 0;
   color: var(--muted);
 }

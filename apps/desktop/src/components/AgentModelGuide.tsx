@@ -162,26 +162,26 @@ export default function AgentModelGuide({ metadata, connected, route, directTarg
   }
 
   return (
-    <section className="agent-model-guide agent-flat-surface" aria-label={heading}>
+    <section className="agent-detail-card agent-model-guide" aria-label={heading}>
       <h3 className="sr-only">{heading}</h3>
       <div className="agent-model-guide-primary">
-      <span className="agent-model-guide-label" aria-hidden="true">{connected
-        ? copy("Model entry", "模型入口", "模型入口", "モデル入口")
-        : copy("Select after connection", "接入后选择", "接入後選擇", "接続後に選択")}</span>
-      <dl className="agent-model-guide-values">
-        {guide.provider && <div><dt>{copy("Provider", "供应商", "供應商", "プロバイダー")}</dt><dd>{guide.provider}</dd></div>}
-        <div>
-          <dt>{copy("Model", "模型", "模型", "モデル")}</dt>
-          <dd>
-            <strong>{guide.model ?? copy("Keep the existing model options", "沿用原有模型选项", "沿用原有模型選項", "既存のモデル選択を使用")}</strong>
-            {guide.model && <Button variant="ghost" size="icon-sm" type="button" onClick={() => void copyModel()}
-              aria-label={copy("Copy model name", "复制模型名称", "複製模型名稱", "モデル名をコピー")}
-              title={copy("Copy model name", "复制模型名称", "複製模型名稱", "モデル名をコピー")}>
-              {copied ? <Check aria-hidden="true" /> : <Copy aria-hidden="true" />}
-            </Button>}
-          </dd>
-        </div>
-      </dl>
+        <span className="agent-detail-title" aria-hidden="true">{connected
+          ? copy("Model entry", "模型入口", "模型入口", "モデル入口")
+          : copy("Select after connection", "接入后选择", "接入後選擇", "接続後に選択")}</span>
+        <dl className="agent-model-guide-values">
+          {guide.provider && <div><dt className="agent-detail-label">{copy("Provider", "供应商", "供應商", "プロバイダー")}</dt><dd><code className="agent-detail-value">{guide.provider}</code></dd></div>}
+          <div>
+            <dt className="agent-detail-label">{copy("Model", "模型", "模型", "モデル")}</dt>
+            <dd>
+              <strong className="agent-detail-title">{guide.model ?? copy("Keep the existing model options", "沿用原有模型选项", "沿用原有模型選項", "既存のモデル選択を使用")}</strong>
+              {guide.model && <Button variant="ghost" size="icon-sm" type="button" onClick={() => void copyModel()}
+                aria-label={copy("Copy model name", "复制模型名称", "複製模型名稱", "モデル名をコピー")}
+                title={copy("Copy model name", "复制模型名称", "複製模型名稱", "モデル名をコピー")}>
+                {copied ? <Check aria-hidden="true" /> : <Copy aria-hidden="true" />}
+              </Button>}
+            </dd>
+          </div>
+        </dl>
       </div>
       <TooltipProvider>
         <Tooltip>

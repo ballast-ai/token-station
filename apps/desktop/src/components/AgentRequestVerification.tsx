@@ -130,17 +130,28 @@ export default function AgentRequestVerification({
     `${agentName} で新しいセッションを開き、短いメッセージを送ってください。`,
   );
 
+  const status = result.status === "succeeded"
+    ? { tone: "success", label: copy("Request verified", "请求已验证", "請求已驗證", "リクエストを確認済み") }
+    : result.status === "waiting"
+      ? { tone: "waiting", label: copy("Waiting for a request", "等待请求", "等待請求", "リクエストを待機中") }
+      : reason
+        ? { tone: "failure", label: copy("Verification failed", "验证失败", "驗證失敗", "確認できませんでした") }
+        : null;
+
   return (
-    <section className="agent-connection-detail agent-request-verification" aria-labelledby={headingId}>
-      <h3 id={headingId}>{copy("First request verification", "首次请求验证", "首次請求驗證", "初回リクエストの確認")}</h3>
-      <div aria-live="polite" aria-atomic="true" className="agent-verification-result">
+    <section className="agent-detail-card agent-request-verification" aria-labelledby={headingId}>
+      <div aria-live="polite" aria-atomic="true" className="agent-verification-result agent-detail-help">
+        <div className="agent-verification-heading">
+          <h3 id={headingId} className="agent-detail-title">{copy("First request verification", "首次请求验证", "首次請求驗證", "初回リクエストの確認")}</h3>
+          {status && <span className="agent-verification-status" data-tone={status.tone}>{status.label}</span>}
+        </div>
         {result.status === "idle" && (
           <p>{copy("Check which model answers your Agent’s next request.", "查看下一次 Agent 请求实际使用的模型。", "查看下一次 Agent 請求實際使用的模型。", "Agent の次のリクエストに応答するモデルを確認します。")}</p>
         )}
         {result.status === "starting" && <p>{copy("Starting the check…", "正在开始验证…", "正在開始驗證…", "確認を開始しています…")}</p>}
         {result.status === "waiting" && <>
           <p>{sendMessage}</p>
-          <p className="sub">{copy(
+          <p>{copy(
             `This check can detect requests from any ${agentName} installation using this gateway.`,
             `此验证可检测所有通过此网关发送请求的 ${agentName} 安装。`,
             `此驗證可偵測所有透過此閘道傳送請求的 ${agentName} 安裝。`,
@@ -148,15 +159,16 @@ export default function AgentRequestVerification({
           )}</p>
         </>}
         {reason && <>
-          <p>{failureAdvice(reason, copy)}</p>
+          <p className="agent-verification-advice">{failureAdvice(reason, copy)}</p>
           {expired
             ? <p>{copy("This check has ended. Start a new check before sending another message.", "本轮验证已结束。请先点击「重新验证」，再发送消息。", "本輪驗證已結束。請先點擊「重新驗證」，再傳送訊息。", "この確認は終了しました。メッセージを送る前に、確認をやり直してください。")}</p>
             : <p>{copy("When you are ready, try a short message in the Agent.", "准备好后，请在 Agent 中用简短消息重试。", "準備好後，請在 Agent 中用簡短訊息重試。", "準備ができたら、Agent で短いメッセージを送ってお試しください。")}</p>}
         </>}
         {result.status === "succeeded" && <>
-          <strong>{copy("Request verified", "请求已验证", "請求已驗證", "リクエストを確認済み")}</strong>
-          <p>{copy("Actual provider and model", "实际供应商和模型", "實際供應商和模型", "実際のプロバイダーとモデル")}</p>
-          <p><code>{result.upstream} / {result.model}</code></p>
+          <dl className="agent-verification-target">
+            <dt className="agent-detail-label">{copy("Actual provider and model", "实际供应商和模型", "實際供應商和模型", "実際のプロバイダーとモデル")}</dt>
+            <dd><code className="agent-detail-value">{result.upstream} / {result.model}</code></dd>
+          </dl>
           {alternateTarget && <p>{copy("This request used an alternate routing target.", "本次请求使用了备用路由目标。", "本次請求使用了備用路由目標。", "このリクエストは代替ルートで処理されました。")}</p>}
         </>}
         {result.status === "timed_out" && <p>{copy("No completed request was detected in 60 seconds. Check that the Agent has loaded its current settings, then start a new check.", "60 秒内未检测到完成的请求。确认 Agent 已加载当前接入配置，然后重新验证。", "60 秒內未偵測到完成的請求。請確認 Agent 已載入目前的接入設定，再開始新的驗證。", "60 秒以内に完了したリクエストを検出できませんでした。Agent が現在の設定を読み込んだことを確認して、再試行してください。")}</p>}
@@ -165,21 +177,22 @@ export default function AgentRequestVerification({
       </div>
       <div className="agent-verification-actions">
         {reason && PROVIDER_FAILURES.includes(reason) && onOpenProviders && (
-          <Button type="button" variant="secondary" size="sm" onClick={onOpenProviders}>
+          <Button className="agent-detail-action" type="button" variant="outline" size="sm" onClick={onOpenProviders}>
             {copy("Open Providers", "打开供应商设置", "開啟供應商設定", "プロバイダー設定を開く")}
           </Button>
         )}
         {(alternateTarget || reason === "route" || reason === "request_rejected" || reason === "timeout") && onOpenRouting && (
-          <Button type="button" variant="secondary" size="sm" onClick={onOpenRouting}>
+          <Button className="agent-detail-action" type="button" variant={reason ? "outline" : "ghost"} size="sm" onClick={onOpenRouting}>
             {copy("Open Agent routing", "打开 Agent 路由", "開啟 Agent 路由", "Agent ルーティングを開く")}
           </Button>
         )}
         {result.status === "waiting" ? (
-          <Button type="button" variant="secondary" size="sm" onClick={stop}>
+          <Button className="agent-detail-action" type="button" variant="ghost" size="sm" onClick={stop}>
             {copy("Stop waiting", "停止等待", "停止等待", "待機を停止")}
           </Button>
         ) : (
-          <Button type="button" variant="secondary" size="sm" disabled={result.status === "starting"} onClick={() => void begin()}>
+          <Button className="agent-detail-action" type="button" variant={result.status === "idle" || result.status === "starting" ? "outline" : "ghost"}
+            size="sm" disabled={result.status === "starting"} onClick={() => void begin()}>
             {result.status === "idle" || result.status === "starting"
               ? copy("Verify a request", "验证请求", "驗證請求", "リクエストを確認")
               : copy("Start a new check", "重新验证", "重新驗證", "確認をやり直す")}

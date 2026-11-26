@@ -1,13 +1,8 @@
 .agent-model-guide {
   display: grid;
   grid-template-columns: minmax(0, 1fr) auto;
-  flex: 0 0 auto;
   align-items: center;
   gap: 3px 12px;
-  min-width: 0;
-  padding: 12px 16px;
-  border-radius: 9px;
-  background: var(--surface-2);
 }
 
 .agent-model-guide-primary {
@@ -16,12 +11,6 @@
   align-items: center;
   gap: 4px 16px;
   min-width: 0;
-}
-
-.agent-model-guide-label {
-  color: var(--muted);
-  font-size: 12px;
-  white-space: nowrap;
 }
 
 .agent-model-guide-values {
@@ -42,9 +31,7 @@
 }
 
 .agent-model-guide-values dt {
-  color: var(--muted);
-  font-size: 11px;
-  white-space: nowrap;
+  flex-shrink: 0;
 }
 
 .agent-model-guide-values dd {
@@ -53,15 +40,12 @@
   gap: 4px;
   min-width: 0;
   margin: 0;
-  color: var(--ink);
-  font-size: 13px;
   overflow-wrap: anywhere;
   user-select: text;
 }
 
 .agent-model-guide-values strong {
   min-width: 0;
-  font-weight: 600;
 }
 
 .agent-model-guide-help {
