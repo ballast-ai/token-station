@@ -3469,7 +3469,7 @@ impl Gateway {
 
     #[allow(clippy::too_many_arguments)] // the request pipeline's real surface
     #[allow(clippy::too_many_lines)] // admission + scope + dispatch, read top-down
-    fn chat_scoped_inner(
+    pub(crate) fn chat_scoped_inner(
         &self,
         ctx: &RequestContext,
         agent_id: Option<&str>,
@@ -3480,7 +3480,7 @@ impl Gateway {
         body: &[u8],
         record_body: bool,
         emit: &mut dyn FnMut(Reply) -> bool,
-    ) {
+    ) -> RequestRecord {
         let clock = std::time::Instant::now();
         let started_at_ms = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -3553,7 +3553,7 @@ impl Gateway {
                 }));
                 record.latency_ms = u64::try_from(clock.elapsed().as_millis()).unwrap_or(u64::MAX);
                 self.recorder.record(&record);
-                return;
+                return record;
             }
         };
         let Some(router) = router else {
@@ -3589,7 +3589,7 @@ impl Gateway {
             emit(Reply::BeginJson(rendered));
             record.latency_ms = u64::try_from(clock.elapsed().as_millis()).unwrap_or(u64::MAX);
             self.recorder.record(&record);
-            return;
+            return record;
         };
 
         // Embeddings stay outside the synchronous generation protocols.
@@ -3615,14 +3615,14 @@ impl Gateway {
             }));
             record.latency_ms = u64::try_from(clock.elapsed().as_millis()).unwrap_or(u64::MAX);
             self.recorder.record(&record);
-            return;
+            return record;
         }
 
         // Concurrency admission: take a global and a per-Agent permit, held for
         // the whole exchange. Over a ceiling we refuse with 429 rather than pile
         // another request onto the upstreams.
         let Some(global_permit) = self.admission.enter_global() else {
-            self.refuse_concurrency(
+            return self.refuse_concurrency(
                 started_at_ms,
                 agent_id,
                 running_revision,
@@ -3631,10 +3631,9 @@ impl Gateway {
                 &clock,
                 emit,
             );
-            return;
         };
         let Some(agent_permit) = self.admission.enter_agent(agent_id.unwrap_or("")) else {
-            self.refuse_concurrency(
+            return self.refuse_concurrency(
                 started_at_ms,
                 agent_id,
                 running_revision,
@@ -3643,7 +3642,6 @@ impl Gateway {
                 &clock,
                 emit,
             );
-            return;
         };
         let _permits = (global_permit, agent_permit);
 
@@ -3744,6 +3742,7 @@ impl Gateway {
             eprintln!("request body snapshot write failed: {error}");
         }
         self.recorder.record(&record);
+        record
     }
 
     /// The response for a request turned away at a concurrency ceiling: a 429,
@@ -3759,7 +3758,7 @@ impl Gateway {
         path: &str,
         clock: &std::time::Instant,
         emit: &mut dyn FnMut(Reply) -> bool,
-    ) {
+    ) -> RequestRecord {
         let refusal = ErrorEnvelope::new(
             ErrorCode::RateLimit,
             429,
@@ -3782,6 +3781,7 @@ impl Gateway {
         }));
         record.latency_ms = u64::try_from(clock.elapsed().as_millis()).unwrap_or(u64::MAX);
         self.recorder.record(&record);
+        record
     }
 
     /// The `match_inbound` step: the first loaded adapter that claims

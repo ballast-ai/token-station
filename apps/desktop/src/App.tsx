@@ -1213,6 +1213,9 @@ function StationApp({ onStartupSettled, launchComplete = true }: AppProps) {
               onSaveQuota={saveQuota}
               onSaveQuotaPlan={saveQuotaPlan}
               onViewQuotaUsage={() => navigate("quota-usage")}
+              onOpenVerificationProviders={() => navigate("providers")}
+              onOpenVerificationRouting={() => navigate(`agent-route:${metadata.agent_id}`)}
+              runtimeInstanceId={state.serve.instance_id}
               onSetRoutingMode={(mode) => void run(() => setRoutingMode(mode, metadata.agent_id))}
               onApplyDirect={(upstream, model) => run(async () => {
                 await setDirectRoute(upstream, model, metadata.agent_id);

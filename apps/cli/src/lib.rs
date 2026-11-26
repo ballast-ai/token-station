@@ -19,6 +19,7 @@
 mod accounting;
 pub mod admin;
 pub mod admission;
+pub mod agent_verification;
 pub mod backup;
 pub mod bodylog;
 pub mod budget;

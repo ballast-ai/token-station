@@ -22,9 +22,12 @@ use tokio::sync::{Semaphore, mpsc, watch};
 use tokio_stream::StreamExt;
 use tokio_stream::wrappers::ReceiverStream;
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::admin::AdminContext;
+use crate::agent_verification::{
+    AgentVerification, AgentVerificationStatus, Failure, ReplyEvidence,
+};
 use crate::cancel::{CancelReason, CancelToken};
 use crate::gateway::{Gateway, MAX_INBOUND_BODY, Reply};
 use crate::request_context::RequestContext;
@@ -187,6 +190,7 @@ pub struct AppState {
     pub control: ServerControl,
     /// Bounds blocking workers before request bodies are consumed.
     worker_slots: Arc<Semaphore>,
+    agent_verification: Option<Arc<AgentVerification>>,
 }
 
 impl AppState {
@@ -204,13 +208,20 @@ impl AppState {
             running_revision: None,
             control: ServerControl::new(),
             worker_slots: Arc::new(Semaphore::new(worker_limit)),
+            agent_verification: None,
         }
     }
 
     #[must_use]
-    pub const fn with_running_revision(mut self, revision: u64) -> Self {
+    pub fn with_running_revision(mut self, revision: u64) -> Self {
         self.running_revision = Some(revision);
+        self.agent_verification = Some(Arc::new(AgentVerification::default()));
         self
+    }
+
+    #[must_use]
+    pub fn agent_verification(&self) -> Option<&AgentVerification> {
+        self.agent_verification.as_deref()
     }
 }
 
@@ -635,6 +646,10 @@ async fn send_reply(ctx: &RequestContext, tx: &mpsc::Sender<Reply>, reply: Reply
     }
 }
 
+#[allow(
+    clippy::too_many_lines,
+    reason = "HTTP admission, cancellation and delivery share one lifecycle"
+)]
 async fn chat(State(state): State<AppState>, request: Request<Body>) -> Response {
     let (parts, body) = request.into_parts();
     let method = parts.method;
@@ -650,7 +665,25 @@ async fn chat(State(state): State<AppState>, request: Request<Body>) -> Response
     if method == Method::GET && scoped.canonical_path == "/v1/models" {
         return models_response(&state, scoped.agent_id);
     }
+    let verification = state.agent_verification.as_ref().and_then(|tracker| {
+        let ticket = tracker.ticket(
+            scoped.agent_id?,
+            method.as_str(),
+            scoped.canonical_path,
+            Instant::now(),
+        )?;
+        Some((Arc::clone(tracker), ticket))
+    });
     let Ok(worker_permit) = Arc::clone(&state.worker_slots).try_acquire_owned() else {
+        if let Some((tracker, ticket)) = verification {
+            tracker.finish(
+                ticket,
+                Instant::now(),
+                AgentVerificationStatus::Failed {
+                    reason: Failure::Busy,
+                },
+            );
+        }
         return concurrency_refusal(scoped.canonical_path);
     };
     let ctx = state.control.request_context();
@@ -696,7 +729,12 @@ async fn chat(State(state): State<AppState>, request: Request<Body>) -> Response
     let worker = tokio::task::spawn_blocking(move || {
         let _worker_permit = worker_permit;
         let _in_flight = in_flight;
-        gateway.chat_scoped(
+        let mut observation = verification.map(|(tracker, ticket)| {
+            let evidence = ReplyEvidence::for_ticket(ticket);
+            (tracker, ticket, evidence)
+        });
+        let mut delivered = true;
+        let record = gateway.chat_scoped_inner(
             &ctx,
             agent_id.as_deref(),
             running_revision,
@@ -704,8 +742,19 @@ async fn chat(State(state): State<AppState>, request: Request<Body>) -> Response
             &path,
             &headers,
             &body,
-            &mut |reply| runtime.block_on(send_reply(&ctx, &tx, reply)),
+            true,
+            &mut |reply| {
+                if let Some((_, _, evidence)) = &mut observation {
+                    evidence.observe(&reply);
+                }
+                let accepted = runtime.block_on(send_reply(&ctx, &tx, reply));
+                delivered &= accepted;
+                accepted
+            },
         );
+        if let Some((tracker, ticket, evidence)) = observation {
+            tracker.finish(ticket, Instant::now(), evidence.result(&record, delivered));
+        }
     });
 
     let first = rx.recv().await;

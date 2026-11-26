@@ -185,6 +185,14 @@ impl RunningServer {
         Arc::clone(&self.app_state.gateway)
     }
 
+    pub(crate) fn agent_verification(
+        &self,
+    ) -> &token_station_cli::agent_verification::AgentVerification {
+        self.app_state
+            .agent_verification()
+            .expect("published Desktop server")
+    }
+
     /// Whether an unscoped Home request can use this exact Gateway without
     /// crossing a configuration or credential-generation boundary. Agent
     /// routes, profiles, budgets, listener/auth settings, and inbound Agent
@@ -301,6 +309,7 @@ impl RunningServer {
         self.app_state
             .gateway
             .install_prevalidated_agent_router(prepared.gateway_plan);
+        self.agent_verification().invalidate(&prepared.agent_id);
         self.agent_harness_overrides
             .insert(prepared.agent_id.clone(), prepared.harness);
         self.agent_router_overrides
@@ -718,6 +727,45 @@ mod tests {
         assert_eq!(
             running.agent_router_override("opencode"),
             Some(Some(&router))
+        );
+        running.drain_and_shutdown();
+    }
+
+    #[test]
+    fn hot_agent_router_invalidates_only_its_observation_on_the_same_running_revision() {
+        use token_station_cli::agent_verification::AgentVerificationStatus;
+
+        let mut serving = test_config();
+        serving.server.listen = "127.0.0.1:0".to_owned();
+        serving.server.auth = false;
+        serving.data.metrics = false;
+        let mut running = prepare_server(serving)
+            .unwrap()
+            .bind()
+            .unwrap()
+            .publish(1, BTreeMap::new())
+            .unwrap();
+        let now = Instant::now();
+        let codex = running.agent_verification().begin("codex", now).unwrap();
+        let claude = running
+            .agent_verification()
+            .begin("claude-code", now)
+            .unwrap();
+        let prepared = running
+            .prepare_agent_router_reload("codex", None, None)
+            .unwrap();
+        running.install_prevalidated_agent_router(prepared);
+
+        assert_eq!(running.running_revision(), 1);
+        assert_eq!(
+            running.agent_verification().status("codex", codex, now),
+            AgentVerificationStatus::Invalidated
+        );
+        assert_eq!(
+            running
+                .agent_verification()
+                .status("claude-code", claude, now),
+            AgentVerificationStatus::Waiting
         );
         running.drain_and_shutdown();
     }

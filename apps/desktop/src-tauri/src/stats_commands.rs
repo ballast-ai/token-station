@@ -1,4 +1,50 @@
 use crate::*;
+use std::time::Instant;
+use token_station_cli::agent_verification::{AgentVerification, AgentVerificationStatus};
+
+fn running_agent_verification(inner: &AppInner) -> Option<&AgentVerification> {
+    match &inner.server {
+        ServerLifecycle::Running { server, .. }
+            if server.is_task_alive() && server.is_accepting() =>
+        {
+            Some(server.agent_verification())
+        }
+        _ => None,
+    }
+}
+
+#[tauri::command]
+pub(crate) fn begin_agent_verification(
+    state: State<'_, AppStateManaged>,
+    agent_id: String,
+) -> Option<u64> {
+    let inner = state.0.lock().unwrap();
+    running_agent_verification(&inner)?.begin(&agent_id, Instant::now())
+}
+
+#[tauri::command]
+pub(crate) fn get_agent_verification(
+    state: State<'_, AppStateManaged>,
+    agent_id: String,
+    observation_id: u64,
+) -> AgentVerificationStatus {
+    let inner = state.0.lock().unwrap();
+    running_agent_verification(&inner).map_or(AgentVerificationStatus::Invalidated, |tracker| {
+        tracker.status(&agent_id, observation_id, Instant::now())
+    })
+}
+
+#[tauri::command]
+pub(crate) fn stop_agent_verification(
+    state: State<'_, AppStateManaged>,
+    agent_id: String,
+    observation_id: u64,
+) {
+    let inner = state.0.lock().unwrap();
+    if let Some(tracker) = running_agent_verification(&inner) {
+        tracker.stop(&agent_id, observation_id);
+    }
+}
 
 struct BudgetSnapshot {
     db: PathBuf,

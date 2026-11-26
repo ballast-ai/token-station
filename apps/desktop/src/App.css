@@ -8612,6 +8612,23 @@ pre.block {
   background: color-mix(in srgb, var(--surface-2) 76%, var(--surface));
 }
 
+.agent-request-verification h3,
+.agent-verification-result p {
+  margin: 0;
+}
+
+.agent-verification-result {
+  display: grid;
+  gap: 4px;
+  overflow-wrap: anywhere;
+}
+
+.agent-verification-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
 .agent-connection-facts {
   display: grid;
   grid-template-columns: minmax(0, 1fr);

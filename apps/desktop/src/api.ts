@@ -1401,6 +1401,24 @@ export const scanAgents = () => invoke<AgentView[]>("scan_agents");
 /** Refresh runtime ownership/connection overlays without running installation discovery again. */
 export const getCachedAgentViews = () => invoke<AgentView[]>("get_cached_agent_views");
 
+export type AgentVerificationFailure =
+  | "route" | "provider_authentication" | "payment" | "busy" | "provider_protocol"
+  | "provider_unavailable" | "incomplete" | "cancelled" | "timeout" | "request_rejected" | "internal";
+
+export type AgentVerificationStatus =
+  | { status: "waiting" | "invalidated" | "timed_out" }
+  | { status: "succeeded"; request_id: string; upstream: string; model: string }
+  | { status: "failed"; reason: AgentVerificationFailure };
+
+export const beginAgentVerification = (agentId: AgentId) =>
+  invoke<number | null>("begin_agent_verification", { agentId });
+
+export const getAgentVerification = (agentId: AgentId, observationId: number) =>
+  invoke<AgentVerificationStatus>("get_agent_verification", { agentId, observationId });
+
+export const stopAgentVerification = (agentId: AgentId, observationId: number) =>
+  invoke<void>("stop_agent_verification", { agentId, observationId });
+
 export const planAgentConnection = (
   agentId: AgentId,
   installationPath: string,

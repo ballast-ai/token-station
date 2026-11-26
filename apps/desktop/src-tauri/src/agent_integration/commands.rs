@@ -3036,6 +3036,12 @@ pub(crate) fn apply_agent_plan(
     Ok(outcome)
 }
 
+fn invalidate_request_verification(inner: &crate::AppInner, agent_id: &str) {
+    if let crate::ServerLifecycle::Running { server, .. } = &inner.server {
+        server.agent_verification().invalidate(agent_id);
+    }
+}
+
 fn apply_agent_plan_with_scan(
     state: &AgentCommandState,
     app_state: &AppStateManaged,
@@ -3062,13 +3068,15 @@ fn apply_agent_plan_with_scan(
     } else {
         None
     };
-    state.apply_from_cached_scan(
+    let outcome = state.apply_from_cached_scan(
         operation_id,
         confirmation_token,
         session_label,
         &[PlanIntent::Connect, PlanIntent::Disconnect],
         runtime.as_ref(),
-    )
+    )?;
+    invalidate_request_verification(&inner, &outcome.agent_id);
+    Ok(outcome)
 }
 
 #[tauri::command(async)]
@@ -3110,11 +3118,13 @@ pub(crate) fn plan_agent_forced_disconnect(
 pub(crate) fn force_forget_agent(
     app: AppHandle,
     state: State<'_, AgentCommandState>,
+    app_state: State<'_, AppStateManaged>,
     agent_id: String,
     installation_path: String,
 ) -> Result<(), AgentCommandError> {
     state.refresh_scan()?;
     state.force_forget(&agent_id, &installation_path)?;
+    invalidate_request_verification(&app_state.0.lock().unwrap(), &agent_id);
     crate::desktop_shell::update_agent_menu(&app);
     Ok(())
 }
@@ -3149,17 +3159,20 @@ pub(crate) fn plan_snapshot_restore(
 #[tauri::command(async)]
 pub(crate) fn apply_snapshot_restore(
     state: State<'_, AgentCommandState>,
+    app_state: State<'_, AppStateManaged>,
     window: WebviewWindow,
     operation_id: String,
     confirmation_token: String,
 ) -> Result<TransactionOutcome, AgentCommandError> {
-    state.apply(
+    let outcome = state.apply(
         &operation_id,
         &confirmation_token,
         window.label(),
         &[PlanIntent::Restore],
         None,
-    )
+    )?;
+    invalidate_request_verification(&app_state.0.lock().unwrap(), &outcome.agent_id);
+    Ok(outcome)
 }
 
 #[cfg(test)]

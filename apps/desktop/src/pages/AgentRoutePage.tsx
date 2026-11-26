@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import {
   AlertTriangle,
   ChevronDown,
@@ -50,6 +50,7 @@ import TierRouteEditor from "../components/TierRouteEditor";
 import HarnessModelMapping from "../components/HarnessModelMapping";
 import InstallationPicker from "../components/InstallationPicker";
 import AgentModelGuide from "../components/AgentModelGuide";
+import AgentRequestVerification from "../components/AgentRequestVerification";
 import QuotaPriorityPanel from "../components/QuotaPriorityPanel";
 import RoutingModeSelector from "../components/RoutingModeSelector";
 import DirectRoutePanel from "../components/DirectRoutePanel";
@@ -106,6 +107,9 @@ interface AgentRoutePageProps {
   onSaveQuota: (accounts: QuotaAccount[]) => void;
   onSaveQuotaPlan: SaveQuotaPlan;
   onViewQuotaUsage: () => void;
+  onOpenVerificationProviders?: () => void;
+  onOpenVerificationRouting?: () => void;
+  runtimeInstanceId?: string | null;
   onSetRoutingMode?: (mode: RoutingMode) => void;
   onApplyDirect?: (upstream: string, model: string) => void | Promise<boolean>;
   onDeleteProfile?: (name: string) => void | Promise<boolean>;
@@ -436,6 +440,9 @@ export default function AgentRoutePage({
   onSaveQuota,
   onSaveQuotaPlan,
   onViewQuotaUsage,
+  onOpenVerificationProviders,
+  onOpenVerificationRouting,
+  runtimeInstanceId,
   onSetRoutingMode = () => {},
   onApplyDirect = () => {},
   onDeleteProfile = () => {},
@@ -450,6 +457,8 @@ export default function AgentRoutePage({
   const [localSelectedPath, setLocalSelectedPath] = useState("");
   const selectedPath = selectedInstallationPath ?? localSelectedPath;
   const [busy, setBusy] = useState(false);
+  const [verifyAfterConnectPath, setVerifyAfterConnectPath] = useState<string | null>(null);
+  const clearVerifyAfterConnectPath = useCallback(() => setVerifyAfterConnectPath(null), []);
   const [cursorStatus, setCursorStatus] = useState<CursorProviderStatusView | null>(null);
   const [pendingPlan, setPendingPlan] = useState<{
     intent: "connect" | "restore" | "review";
@@ -680,6 +689,7 @@ export default function AgentRoutePage({
     setBusy(true);
     try {
       await applyAgentPlan(plan.operation_id, plan.confirmation_token);
+      setVerifyAfterConnectPath(intent === "connect" ? selectedPath : null);
       setPendingPlan(null);
       showSuccess(
         intent === "connect"
@@ -945,6 +955,7 @@ export default function AgentRoutePage({
             disabled={busy}
             onboardingTarget="agent-installation"
             onSelect={(path) => {
+              clearVerifyAfterConnectPath();
               if (onInstallationPathChange) {
                 onInstallationPathChange(path);
               } else {
@@ -1007,6 +1018,21 @@ export default function AgentRoutePage({
           </div>
         </div>
       </header>
+
+      {serveRunning && !applying && installation?.connected
+        && (metadata.agent_id === "claude-code" || metadata.agent_id === "codex") && (
+          <AgentRequestVerification
+            key={JSON.stringify([metadata.agent_id, selectedPath, runtimeInstanceId])}
+            agentId={metadata.agent_id}
+            agentName={metadata.display_name}
+            autoStart={verifyAfterConnectPath === selectedPath}
+            onAutoStart={clearVerifyAfterConnectPath}
+            expectedTarget={route.routing_mode === "direct" && !route.harness_model_mapping_enabled
+              ? route.direct_target : null}
+            onOpenProviders={onOpenVerificationProviders}
+            onOpenRouting={onOpenVerificationRouting}
+          />
+        )}
 
       <AgentModelGuide
         key={metadata.agent_id}
