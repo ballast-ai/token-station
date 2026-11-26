@@ -1,5 +1,6 @@
 //! Ephemeral evidence from newly admitted Desktop Agent generation requests.
 
+use std::collections::BTreeMap;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
@@ -51,6 +52,8 @@ pub enum Failure {
     Cancelled,
     Timeout,
     RequestRejected,
+    BodyTooLarge,
+    UploadTimeout,
     Internal,
 }
 
@@ -64,14 +67,19 @@ pub enum AgentVerificationStatus {
         request_id: String,
         upstream: String,
         model: String,
+        used_alternate_target: bool,
     },
     Failed {
+        reason: Failure,
+    },
+    ExpiredFailure {
         reason: Failure,
     },
 }
 
 struct Observation {
     id: u64,
+    started_at: Instant,
     deadline: Instant,
     status: AgentVerificationStatus,
 }
@@ -102,12 +110,19 @@ impl AgentVerification {
     /// # Panics
     ///
     /// Panics if the observation lock is poisoned.
-    pub fn begin(&self, agent: &str, now: Instant) -> Option<u64> {
+    pub fn begin(&self, agent: &str) -> Option<u64> {
+        self.begin_with_clock(agent, Instant::now)
+    }
+
+    fn begin_with_clock(&self, agent: &str, now: impl FnOnce() -> Instant) -> Option<u64> {
         let scope = Scope::from_agent(agent)?;
+        let mut slot = self.slot(scope).lock().expect("observation lock");
         let id = NEXT_OBSERVATION.fetch_add(1, Ordering::Relaxed);
-        *self.slot(scope).lock().expect("observation lock") = Some(Observation {
+        let started_at = now();
+        *slot = Some(Observation {
             id,
-            deadline: now + OBSERVATION_WINDOW,
+            started_at,
+            deadline: started_at + OBSERVATION_WINDOW,
             status: AgentVerificationStatus::Waiting,
         });
         Some(id)
@@ -124,14 +139,17 @@ impl AgentVerification {
             return AgentVerificationStatus::Invalidated;
         };
         let slot = self.slot(scope).lock().expect("observation lock");
-        match slot.as_ref().filter(|entry| entry.id == id) {
-            Some(entry)
-                if entry.status == AgentVerificationStatus::Waiting && now >= entry.deadline =>
-            {
+        let Some(entry) = slot.as_ref().filter(|entry| entry.id == id) else {
+            return AgentVerificationStatus::Invalidated;
+        };
+        match entry.status {
+            AgentVerificationStatus::Waiting if now >= entry.deadline => {
                 AgentVerificationStatus::TimedOut
             }
-            Some(entry) => entry.status.clone(),
-            None => AgentVerificationStatus::Invalidated,
+            AgentVerificationStatus::Failed { reason } if now >= entry.deadline => {
+                AgentVerificationStatus::ExpiredFailure { reason }
+            }
+            _ => entry.status.clone(),
         }
     }
 
@@ -165,14 +183,17 @@ impl AgentVerification {
         agent: &str,
         method: &str,
         path: &str,
-        now: Instant,
+        arrived_at: Instant,
     ) -> Option<VerificationTicket> {
         let scope = Scope::from_agent(agent)?;
         if method != "POST" || path != scope.endpoint() {
             return None;
         }
         let slot = self.slot(scope).lock().expect("observation lock");
-        let entry = slot.as_ref().filter(|entry| entry.accepts(now))?;
+        let entry = slot.as_ref().filter(|entry| {
+            (entry.started_at..entry.deadline).contains(&arrived_at)
+                && !matches!(entry.status, AgentVerificationStatus::Succeeded { .. })
+        })?;
         Some(VerificationTicket {
             scope,
             id: entry.id,
@@ -186,18 +207,16 @@ impl AgentVerification {
         result: AgentVerificationStatus,
     ) {
         let mut slot = self.slot(ticket.scope).lock().expect("observation lock");
-        if let Some(entry) = slot
-            .as_mut()
-            .filter(|entry| entry.id == ticket.id && entry.accepts(now))
+        let Some(entry) = slot.as_mut().filter(|entry| entry.id == ticket.id) else {
+            return;
+        };
+        let first_late_failure = entry.status == AgentVerificationStatus::Waiting
+            && matches!(result, AgentVerificationStatus::Failed { .. });
+        if !matches!(entry.status, AgentVerificationStatus::Succeeded { .. })
+            && (now < entry.deadline || first_late_failure)
         {
             entry.status = result;
         }
-    }
-}
-
-impl Observation {
-    fn accepts(&self, now: Instant) -> bool {
-        now < self.deadline && !matches!(self.status, AgentVerificationStatus::Succeeded { .. })
     }
 }
 
@@ -211,10 +230,16 @@ enum ReplyState {
     Invalid,
 }
 
+enum ClaudeBlock {
+    Open { text: bool, usable: bool },
+    Closed,
+}
+
 pub(crate) struct ReplyEvidence {
     scope: Scope,
-    frames: SseFrameDecoder,
+    frames: Option<SseFrameDecoder>,
     output: bool,
+    claude_blocks: BTreeMap<u64, ClaudeBlock>,
     state: ReplyState,
 }
 
@@ -222,8 +247,9 @@ impl ReplyEvidence {
     fn new(scope: Scope) -> Self {
         Self {
             scope,
-            frames: SseFrameDecoder::default(),
+            frames: Some(SseFrameDecoder::default()),
             output: false,
+            claude_blocks: BTreeMap::new(),
             state: ReplyState::Pending,
         }
     }
@@ -232,28 +258,36 @@ impl ReplyEvidence {
         Self::new(ticket.scope)
     }
 
-    pub(crate) fn observe(&mut self, reply: &Reply) {
-        if self.state == ReplyState::Invalid {
-            return;
-        }
+    /// Returns true when this queued reply carries the protocol terminal data.
+    pub(crate) fn observe(&mut self, reply: &Reply) -> bool {
         match reply {
-            Reply::BeginJson(reply) if (200..300).contains(&reply.status) => {
-                if let Ok(document) = serde_json::from_str::<Value>(&reply.body) {
-                    self.document(&document);
-                } else {
-                    self.state = ReplyState::Invalid;
+            Reply::BeginJson(reply) => {
+                if (200..300).contains(&reply.status) {
+                    if let Ok(document) = serde_json::from_str::<Value>(&reply.body) {
+                        self.document(&document);
+                    } else {
+                        self.state = ReplyState::Invalid;
+                    }
                 }
+                true
             }
             Reply::Chunk(chunk) => {
-                let Ok(frames) = self.frames.push(chunk.as_bytes()) else {
-                    self.state = ReplyState::Invalid;
-                    return;
+                let Some(decoder) = &mut self.frames else {
+                    return false;
                 };
+                let Ok(frames) = decoder.push(chunk.as_bytes()) else {
+                    // Release the unfinished frame and stop decoding this stream.
+                    self.frames = None;
+                    self.state = ReplyState::Invalid;
+                    return false;
+                };
+                let mut terminal = false;
                 for frame in frames {
-                    self.event(&frame);
+                    terminal |= self.event(&frame);
                 }
+                terminal
             }
-            _ => {}
+            Reply::BeginStream => false,
         }
     }
 
@@ -280,18 +314,28 @@ impl ReplyEvidence {
         }
     }
 
-    fn event(&mut self, frame: &str) {
+    fn event(&mut self, frame: &str) -> bool {
         let Some(payload) = frame.lines().find_map(|line| line.strip_prefix("data:")) else {
-            return;
+            return false;
         };
         if payload.trim() == "[DONE]" {
-            return;
+            return false;
         }
         let Ok(event) = serde_json::from_str::<Value>(payload) else {
             self.state = ReplyState::Invalid;
-            return;
+            return false;
         };
-        match event["type"].as_str() {
+        let kind = event["type"].as_str();
+        let terminal = matches!(
+            (self.scope, kind),
+            (_, Some("error"))
+                | (Scope::ClaudeCode, Some("message_stop"))
+                | (
+                    Scope::Codex,
+                    Some("response.completed" | "response.failed" | "response.incomplete")
+                )
+        );
+        match kind {
             Some("error" | "response.failed") => self.state = ReplyState::Invalid,
             _ if has_error(&event) => self.state = ReplyState::Invalid,
             _ if matches!(self.state, ReplyState::Incomplete | ReplyState::Invalid) => {}
@@ -305,31 +349,78 @@ impl ReplyEvidence {
                 },
             },
         }
+        terminal
     }
 
     fn claude_event(&mut self, event: &Value) {
-        match (self.state, event["type"].as_str()) {
-            (ReplyState::Pending, Some("message_start"))
-                if event["message"]["type"] == "message" =>
+        let kind = event["type"].as_str().unwrap_or_default();
+        match kind {
+            "message_start"
+                if self.state == ReplyState::Pending && event["message"]["type"] == "message" =>
             {
                 self.state = ReplyState::ClaudeStreaming;
-                self.output |= has_item(&event["message"]["content"], claude_output);
             }
-            (ReplyState::ClaudeStreaming, Some("content_block_start")) => {
-                self.output |= claude_output(&event["content_block"]);
+            "content_block_start" | "content_block_delta" | "content_block_stop" => {
+                if self.state != ReplyState::ClaudeStreaming
+                    || !self.claude_block_event(kind, event)
+                {
+                    self.state = ReplyState::Incomplete;
+                }
             }
-            (ReplyState::ClaudeStreaming, Some("content_block_delta")) => {
-                let delta = &event["delta"];
-                self.output |= delta["type"] == "text_delta" && nonempty(&delta["text"]);
+            "message_delta" if self.state == ReplyState::ClaudeStreaming => {
+                let reason = &event["delta"]["stop_reason"];
+                if !reason.is_null() {
+                    let all_closed = self
+                        .claude_blocks
+                        .values()
+                        .all(|block| matches!(block, ClaudeBlock::Closed));
+                    self.state = if all_closed && claude_stop(reason) {
+                        ReplyState::ClaudeStopped
+                    } else {
+                        ReplyState::Incomplete
+                    };
+                }
             }
-            (ReplyState::ClaudeStreaming, Some("message_delta"))
-                if claude_stop(&event["delta"]["stop_reason"]) =>
-            {
-                self.state = ReplyState::ClaudeStopped;
+            "message_stop" if self.state == ReplyState::ClaudeStopped => {
+                self.state = ReplyState::Complete;
             }
-            (ReplyState::ClaudeStopped, Some("message_stop")) => self.state = ReplyState::Complete,
+            "message_start" | "message_stop" => self.state = ReplyState::Incomplete,
             _ => {}
         }
+    }
+
+    fn claude_block_event(&mut self, kind: &str, event: &Value) -> bool {
+        let Some(index) = event["index"].as_u64() else {
+            return false;
+        };
+        if kind == "content_block_start" {
+            let std::collections::btree_map::Entry::Vacant(entry) = self.claude_blocks.entry(index)
+            else {
+                return false;
+            };
+            let block = &event["content_block"];
+            entry.insert(ClaudeBlock::Open {
+                text: block["type"] == "text",
+                usable: claude_output(block),
+            });
+            return true;
+        }
+        let Some(block) = self.claude_blocks.get_mut(&index) else {
+            return false;
+        };
+        let ClaudeBlock::Open { text, usable } = block else {
+            return false;
+        };
+        if kind == "content_block_stop" {
+            self.output |= *usable;
+            *block = ClaudeBlock::Closed;
+        } else if event["delta"]["type"] == "text_delta" {
+            if !*text || !event["delta"]["text"].is_string() {
+                return false;
+            }
+            *usable |= nonempty(&event["delta"]["text"]);
+        }
+        true
     }
 
     pub(crate) fn result(self, record: &RequestRecord, delivered: bool) -> AgentVerificationStatus {
@@ -371,7 +462,7 @@ impl ReplyEvidence {
         }
         if self.state == ReplyState::Complete
             && self.output
-            && self.frames.finish().is_ok()
+            && self.frames.is_some_and(|frames| frames.finish().is_ok())
             && (200..300).contains(&record.status)
             && let (Some(attempt), Some(route)) = (attempt, record.routing.as_ref())
             && terminal == Some(StreamOutcome::Complete)
@@ -385,6 +476,9 @@ impl ReplyEvidence {
                 request_id: record.request_id.clone(),
                 upstream: attempt.upstream.clone(),
                 model: attempt.model.clone(),
+                used_alternate_target: record.decision.as_ref().is_some_and(|initial| {
+                    initial.upstream != attempt.upstream || initial.model != attempt.model
+                }),
             };
         }
         failed(Failure::Incomplete)
@@ -428,6 +522,9 @@ fn codex_output(item: &Value) -> bool {
         Some("function_call" | "custom_tool_call") => {
             nonempty(&item["call_id"]) && nonempty(&item["name"])
         }
+        // These tool names are implicit in the Responses adapter.
+        Some("local_shell_call") => nonempty(&item["call_id"]) && item["action"].is_object(),
+        Some("tool_search_call") => nonempty(item.get("call_id").unwrap_or(&item["id"])),
         _ => false,
     }
 }

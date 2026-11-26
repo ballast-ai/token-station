@@ -745,12 +745,9 @@ mod tests {
             .unwrap()
             .publish(1, BTreeMap::new())
             .unwrap();
+        let codex = running.agent_verification().begin("codex").unwrap();
+        let claude = running.agent_verification().begin("claude-code").unwrap();
         let now = Instant::now();
-        let codex = running.agent_verification().begin("codex", now).unwrap();
-        let claude = running
-            .agent_verification()
-            .begin("claude-code", now)
-            .unwrap();
         let prepared = running
             .prepare_agent_router_reload("codex", None, None)
             .unwrap();

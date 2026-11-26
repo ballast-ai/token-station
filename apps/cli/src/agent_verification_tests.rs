@@ -2,7 +2,8 @@ use std::time::{Duration, Instant};
 
 use serde_json::json;
 use token_station_metrics::{
-    AttemptRecord, ProviderCallEngine, RecordedDecidedBy, RequestRecord, RoutingRecord,
+    AttemptRecord, DecisionRecord, ProviderCallEngine, RecordedDecidedBy, RequestRecord,
+    RoutingRecord,
 };
 use token_station_protocol::{ErrorCode, StreamOutcome};
 use token_station_router_core::RequestFeatures;
@@ -34,6 +35,15 @@ fn terminal_record() -> RequestRecord {
         decided_by: RecordedDecidedBy::Default,
         fallbacks: 1,
         features: RequestFeatures::default(),
+    });
+    record.decision = Some(DecisionRecord {
+        upstream: "initial".to_owned(),
+        model: "initial-model".to_owned(),
+        pool: "pool".to_owned(),
+        decided_by: RecordedDecidedBy::Quota,
+        fallbacks: 1,
+        features: RequestFeatures::default(),
+        quota: None,
     });
     record.attempt_records = vec![
         AttemptRecord {
@@ -73,7 +83,7 @@ fn observation_requires_new_ingress_on_the_selected_agent_generation_endpoint() 
             .ticket("codex", "POST", "/v1/responses", now)
             .is_none()
     );
-    let id = tracker.begin("codex", now).unwrap();
+    let id = tracker.begin_with_clock("codex", || now).unwrap();
     for (agent, method, path) in [
         ("claude-code", "POST", "/v1/messages"),
         ("codex", "GET", "/v1/models"),
@@ -87,7 +97,7 @@ fn observation_requires_new_ingress_on_the_selected_agent_generation_endpoint() 
         .unwrap();
     tracker.invalidate("codex");
     assert_eq!(tracker.status("codex", id, now), Status::Invalidated);
-    let new = tracker.begin("codex", now).unwrap();
+    let new = tracker.begin_with_clock("codex", || now).unwrap();
     tracker.finish(
         old,
         now,
@@ -99,7 +109,7 @@ fn observation_requires_new_ingress_on_the_selected_agent_generation_endpoint() 
     let before_retry = tracker
         .ticket("codex", "POST", "/v1/responses", now)
         .unwrap();
-    let retry = tracker.begin("codex", now).unwrap();
+    let retry = tracker.begin_with_clock("codex", || now).unwrap();
     tracker.finish(
         before_retry,
         now,
@@ -128,6 +138,7 @@ fn only_completed_delivery_to_the_final_target_can_verify() {
             request_id: "req_fixture".to_owned(),
             upstream: "served".to_owned(),
             model: "served-model".to_owned(),
+            used_alternate_target: true,
         },
     );
     assert_eq!(
@@ -209,34 +220,178 @@ fn codex_requires_a_completed_response_with_usable_output() {
 }
 
 #[test]
-fn claude_requires_output_and_a_clean_terminal_message() {
-    let record = terminal_record();
-    let mut evidence = ReplyEvidence::new(Scope::ClaudeCode);
-    evidence.observe(&Reply::BeginStream);
-    for chunk in [
-        "data: {\"type\":\"message_start\",\"message\":{\"type\":\"message\",\"content\":[]}}\r\n\r\n",
-        "data: {\"type\":\"content_block_delta\",\"delta\":{\"type\":\"text_delta\",\"text\":\"ok",
-        "\"}}\r\n\r\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"}}\n\n",
-        "data: {\"type\":\"message_stop\"}\n\n",
-    ] {
-        evidence.observe(&Reply::Chunk(chunk.to_owned()));
-    }
-    assert!(matches!(
-        evidence.result(&record, true),
-        Status::Succeeded { .. }
-    ));
-
-    let mut incomplete = ReplyEvidence::new(Scope::ClaudeCode);
-    incomplete.observe(&Reply::BeginStream);
-    incomplete.observe(&Reply::Chunk(
-        "data: {\"type\":\"message_stop\"}\n\n".to_owned(),
-    ));
+fn older_ingress_cannot_claim_a_new_slot_after_lock_contention() {
+    let tracker = AgentVerification::default();
+    let arrived = Instant::now();
+    let opened = arrived + Duration::from_millis(1);
+    let first = tracker.begin_with_clock("codex", || opened).unwrap();
+    assert!(
+        tracker
+            .ticket("codex", "POST", "/v1/responses", arrived)
+            .is_none()
+    );
+    let restarted = opened + Duration::from_millis(1);
+    let second = tracker.begin_with_clock("codex", || restarted).unwrap();
+    assert!(
+        tracker
+            .ticket("codex", "POST", "/v1/responses", opened)
+            .is_none()
+    );
     assert_eq!(
-        incomplete.result(&record, true),
+        tracker.status("codex", first, restarted),
+        Status::Invalidated
+    );
+    assert_eq!(tracker.status("codex", second, restarted), Status::Waiting);
+}
+
+#[test]
+fn expired_observation_keeps_the_failure_and_refuses_new_requests() {
+    let tracker = AgentVerification::default();
+    let now = Instant::now();
+    let id = tracker.begin_with_clock("codex", || now).unwrap();
+    let ticket = tracker
+        .ticket("codex", "POST", "/v1/responses", now)
+        .unwrap();
+    let expires = now + Duration::from_mins(1);
+    tracker.finish(
+        ticket,
+        now,
         Status::Failed {
-            reason: Failure::Incomplete
+            reason: Failure::Busy,
+        },
+    );
+    assert_eq!(
+        tracker.status("codex", id, expires),
+        Status::ExpiredFailure {
+            reason: Failure::Busy
         }
     );
+    assert!(
+        tracker
+            .ticket("codex", "POST", "/v1/responses", expires)
+            .is_none()
+    );
+    let next = tracker.begin_with_clock("codex", || expires).unwrap();
+    tracker.finish(
+        ticket,
+        expires,
+        Status::Failed {
+            reason: Failure::Timeout,
+        },
+    );
+    assert_eq!(tracker.status("codex", next, expires), Status::Waiting);
+    let admitted = tracker
+        .ticket("codex", "POST", "/v1/responses", expires)
+        .unwrap();
+    let late = expires + Duration::from_mins(1);
+    tracker.finish(
+        admitted,
+        late,
+        Status::Failed {
+            reason: Failure::UploadTimeout,
+        },
+    );
+    assert_eq!(
+        tracker.status("codex", next, late),
+        Status::ExpiredFailure {
+            reason: Failure::UploadTimeout
+        },
+    );
+}
+
+#[test]
+fn codex_accepts_completed_tool_only_responses_from_the_adapter() {
+    for tool in [
+        json!({"type":"local_shell_call","call_id":"shell","action":{"type":"exec","command":["pwd"]}}),
+        json!({"type":"tool_search_call","id":"search","arguments":{"query":"tool"}}),
+    ] {
+        let completed = json!({"status":"completed","output":[tool]});
+        let mut buffered = ReplyEvidence::new(Scope::Codex);
+        buffered.observe(&reply(&completed));
+        let mut stream = ReplyEvidence::new(Scope::Codex);
+        assert!(!stream.observe(&Reply::BeginStream));
+        let terminal = json!({"type":"response.completed","response":completed});
+        assert!(!stream.observe(&Reply::Chunk(format!("data: {terminal}\n"))));
+        assert!(stream.observe(&Reply::Chunk("\n".to_owned())));
+        for evidence in [buffered, stream] {
+            assert!(matches!(
+                evidence.result(&terminal_record(), true),
+                Status::Succeeded { .. }
+            ));
+        }
+    }
+}
+
+fn event(value: &serde_json::Value) -> Reply {
+    Reply::Chunk(format!("data: {value}\n\n"))
+}
+
+fn claude_stream(blocks: &[serde_json::Value], reason: &str) -> Status {
+    let mut evidence = ReplyEvidence::new(Scope::ClaudeCode);
+    evidence.observe(&Reply::BeginStream);
+    evidence.observe(&event(
+        &json!({"type":"message_start","message":{"type":"message","content":[]}}),
+    ));
+    for frame in blocks {
+        evidence.observe(&event(frame));
+    }
+    evidence.observe(&event(
+        &json!({"type":"message_delta","delta":{"stop_reason":reason}}),
+    ));
+    evidence.observe(&event(&json!({"type":"message_stop"})));
+    evidence.result(&terminal_record(), true)
+}
+
+#[test]
+fn claude_requires_complete_indexed_content_blocks() {
+    let start =
+        json!({"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}});
+    let delta =
+        json!({"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"ok"}});
+    let stop = json!({"type":"content_block_stop","index":0});
+    let wrong =
+        json!({"type":"content_block_delta","index":1,"delta":{"type":"text_delta","text":"ok"}});
+    let ping = json!({"type":"ping"});
+    let usage =
+        json!({"type":"message_delta","delta":{"stop_reason":null},"usage":{"output_tokens":2}});
+    for invalid in [
+        vec![delta.clone()],
+        vec![start.clone(), delta.clone()],
+        vec![start.clone(), wrong, stop.clone()],
+        vec![
+            start.clone(),
+            delta.clone(),
+            json!({"type":"content_block_stop","index":1}),
+        ],
+        vec![
+            start.clone(),
+            delta.clone(),
+            stop.clone(),
+            start.clone(),
+            stop.clone(),
+        ],
+    ] {
+        assert!(!matches!(
+            claude_stream(&invalid, "end_turn"),
+            Status::Succeeded { .. }
+        ));
+    }
+    assert!(matches!(
+        claude_stream(&[start, ping, delta, usage, stop], "end_turn"),
+        Status::Succeeded { .. }
+    ));
+    let tool = json!({"type":"content_block_start","index":1,"content_block":{"type":"tool_use","id":"call","name":"lookup","input":{}}});
+    let arguments = json!({"type":"content_block_delta","index":1,"delta":{"type":"input_json_delta","partial_json":"{}"}});
+    let tool_stop = json!({"type":"content_block_stop","index":1});
+    let thinking = json!({"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":""}});
+    let thinking_stop = json!({"type":"content_block_stop","index":0});
+    assert!(matches!(
+        claude_stream(
+            &[thinking, tool, arguments, thinking_stop, tool_stop],
+            "tool_use"
+        ),
+        Status::Succeeded { .. }
+    ));
 }
 
 #[test]

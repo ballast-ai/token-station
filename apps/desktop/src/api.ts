@@ -1403,12 +1403,13 @@ export const getCachedAgentViews = () => invoke<AgentView[]>("get_cached_agent_v
 
 export type AgentVerificationFailure =
   | "route" | "provider_authentication" | "payment" | "busy" | "provider_protocol"
-  | "provider_unavailable" | "incomplete" | "cancelled" | "timeout" | "request_rejected" | "internal";
+  | "provider_unavailable" | "incomplete" | "cancelled" | "timeout" | "request_rejected"
+  | "body_too_large" | "upload_timeout" | "internal";
 
 export type AgentVerificationStatus =
   | { status: "waiting" | "invalidated" | "timed_out" }
-  | { status: "succeeded"; request_id: string; upstream: string; model: string }
-  | { status: "failed"; reason: AgentVerificationFailure };
+  | { status: "succeeded"; request_id: string; upstream: string; model: string; used_alternate_target: boolean }
+  | { status: "failed" | "expired_failure"; reason: AgentVerificationFailure };
 
 export const beginAgentVerification = (agentId: AgentId) =>
   invoke<number | null>("begin_agent_verification", { agentId });

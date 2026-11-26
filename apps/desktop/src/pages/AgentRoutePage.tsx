@@ -1027,8 +1027,6 @@ export default function AgentRoutePage({
             agentName={metadata.display_name}
             autoStart={verifyAfterConnectPath === selectedPath}
             onAutoStart={clearVerifyAfterConnectPath}
-            expectedTarget={route.routing_mode === "direct" && !route.harness_model_mapping_enabled
-              ? route.direct_target : null}
             onOpenProviders={onOpenVerificationProviders}
             onOpenRouting={onOpenVerificationRouting}
           />

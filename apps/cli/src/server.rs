@@ -7,8 +7,10 @@
 //! module awaits.
 
 use std::convert::Infallible;
+use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::task::{Context, Poll, ready};
 
 use axum::Router;
 use axum::body::{Body, Bytes, to_bytes};
@@ -18,15 +20,15 @@ use axum::response::Response;
 use axum::routing::get;
 use serde::Deserialize;
 use tokio::net::TcpListener;
-use tokio::sync::{Semaphore, mpsc, watch};
-use tokio_stream::StreamExt;
+use tokio::sync::{Semaphore, mpsc, oneshot, watch};
 use tokio_stream::wrappers::ReceiverStream;
+use tokio_stream::{Stream, StreamExt};
 
 use std::time::{Duration, Instant};
 
 use crate::admin::AdminContext;
 use crate::agent_verification::{
-    AgentVerification, AgentVerificationStatus, Failure, ReplyEvidence,
+    AgentVerification, AgentVerificationStatus, Failure, ReplyEvidence, VerificationTicket,
 };
 use crate::cancel::{CancelReason, CancelToken};
 use crate::gateway::{Gateway, MAX_INBOUND_BODY, Reply};
@@ -627,11 +629,121 @@ async fn receive_body(ctx: &RequestContext, body: Body) -> Result<Bytes, StatusC
     }
 }
 
-async fn send_reply(ctx: &RequestContext, tx: &mpsc::Sender<Reply>, reply: Reply) -> bool {
+struct HttpObservation {
+    tracker: Arc<AgentVerification>,
+    ticket: VerificationTicket,
+    finished: bool,
+}
+
+impl HttpObservation {
+    fn new(tracker: Arc<AgentVerification>, ticket: VerificationTicket) -> Self {
+        Self {
+            tracker,
+            ticket,
+            finished: false,
+        }
+    }
+
+    fn finish(mut self, status: AgentVerificationStatus) {
+        self.finished = true;
+        self.tracker.finish(self.ticket, Instant::now(), status);
+    }
+
+    fn response_delivery(
+        self,
+    ) -> (
+        oneshot::Sender<()>,
+        oneshot::Sender<AgentVerificationStatus>,
+    ) {
+        let (acknowledge, consumed) = oneshot::channel();
+        let (publish, outcome) = oneshot::channel();
+        tokio::spawn(async move {
+            if consumed.await.is_ok() {
+                self.finish(outcome.await.unwrap_or(AgentVerificationStatus::Failed {
+                    reason: Failure::Internal,
+                }));
+            }
+        });
+        (acknowledge, publish)
+    }
+}
+
+impl Drop for HttpObservation {
+    fn drop(&mut self) {
+        if !self.finished {
+            self.tracker.finish(
+                self.ticket,
+                Instant::now(),
+                AgentVerificationStatus::Failed {
+                    reason: Failure::Cancelled,
+                },
+            );
+        }
+    }
+}
+
+struct QueuedReply {
+    reply: Reply,
+    terminal: bool,
+}
+
+struct VerifiedResponseBody {
+    first: Option<(Bytes, bool)>,
+    rx: mpsc::Receiver<QueuedReply>,
+    cancel_on_drop: CancelOnDrop,
+    acknowledge: Option<oneshot::Sender<()>>,
+}
+
+impl Stream for VerifiedResponseBody {
+    type Item = Result<Bytes, Infallible>;
+
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        let next = if let Some(first) = self.first.take() {
+            Some(first)
+        } else {
+            ready!(self.rx.poll_recv(cx))
+                .map(|queued| (response_chunk(queued.reply), queued.terminal))
+        };
+        // A client can finish at the protocol terminal without reading HTTP
+        // EOF. A queued frame is evidence only once the HTTP body polls it.
+        if next.as_ref().is_none_or(|(_, terminal)| *terminal)
+            && !self.cancel_on_drop.0.is_cancelled()
+            && let Some(acknowledge) = self.acknowledge.take()
+        {
+            let _ = acknowledge.send(());
+        }
+        Poll::Ready(next.map(|(bytes, _)| Ok(bytes)))
+    }
+}
+
+async fn receive_observed_body(
+    ctx: &RequestContext,
+    body: Body,
+    observation: &mut Option<HttpObservation>,
+) -> Result<Bytes, StatusCode> {
+    let result = receive_body(ctx, body).await;
+    if let Err(status) = result
+        && let Some(observation) = observation.take()
+    {
+        let reason = match status {
+            StatusCode::PAYLOAD_TOO_LARGE => Failure::BodyTooLarge,
+            StatusCode::REQUEST_TIMEOUT => Failure::UploadTimeout,
+            _ => Failure::Cancelled,
+        };
+        observation.finish(AgentVerificationStatus::Failed { reason });
+    }
+    result
+}
+
+async fn send_reply(
+    ctx: &RequestContext,
+    tx: &mpsc::Sender<QueuedReply>,
+    queued: QueuedReply,
+) -> bool {
     // A cancellation response must remain deliverable after cancellation.
     // It may use a free slot, but must never wait on a stalled receiver.
-    if matches!(&reply, Reply::BeginJson(json) if json.status >= 400) {
-        return tx.try_send(reply).is_ok();
+    if matches!(&queued.reply, Reply::BeginJson(json) if json.status >= 400) {
+        return tx.try_send(queued).is_ok();
     }
     let token = ctx.token();
     let signal = token.async_token();
@@ -642,7 +754,7 @@ async fn send_reply(ctx: &RequestContext, tx: &mpsc::Sender<Reply>, reply: Reply
             token.cancel_with(CancelReason::Deadline);
             false
         }
-        result = tx.send(reply) => result.is_ok(),
+        result = tx.send(queued) => result.is_ok(),
     }
 }
 
@@ -651,6 +763,7 @@ async fn send_reply(ctx: &RequestContext, tx: &mpsc::Sender<Reply>, reply: Reply
     reason = "HTTP admission, cancellation and delivery share one lifecycle"
 )]
 async fn chat(State(state): State<AppState>, request: Request<Body>) -> Response {
+    let arrived_at = Instant::now();
     let (parts, body) = request.into_parts();
     let method = parts.method;
     let uri = parts.uri;
@@ -665,31 +778,27 @@ async fn chat(State(state): State<AppState>, request: Request<Body>) -> Response
     if method == Method::GET && scoped.canonical_path == "/v1/models" {
         return models_response(&state, scoped.agent_id);
     }
-    let verification = state.agent_verification.as_ref().and_then(|tracker| {
+    let mut observation = state.agent_verification.as_ref().and_then(|tracker| {
         let ticket = tracker.ticket(
             scoped.agent_id?,
             method.as_str(),
             scoped.canonical_path,
-            Instant::now(),
+            arrived_at,
         )?;
-        Some((Arc::clone(tracker), ticket))
+        Some(HttpObservation::new(Arc::clone(tracker), ticket))
     });
     let Ok(worker_permit) = Arc::clone(&state.worker_slots).try_acquire_owned() else {
-        if let Some((tracker, ticket)) = verification {
-            tracker.finish(
-                ticket,
-                Instant::now(),
-                AgentVerificationStatus::Failed {
-                    reason: Failure::Busy,
-                },
-            );
+        if let Some(observation) = observation {
+            observation.finish(AgentVerificationStatus::Failed {
+                reason: Failure::Busy,
+            });
         }
         return concurrency_refusal(scoped.canonical_path);
     };
     let ctx = state.control.request_context();
     let cancel_on_drop = Some(CancelOnDrop(ctx.token()));
     let in_flight = state.control.begin_request();
-    let body = match receive_body(&ctx, body).await {
+    let body = match receive_observed_body(&ctx, body, &mut observation).await {
         Ok(body) => body,
         Err(StatusCode::PAYLOAD_TOO_LARGE) => return payload_too_large(scoped.canonical_path),
         Err(status) => {
@@ -720,7 +829,15 @@ async fn chat(State(state): State<AppState>, request: Request<Body>) -> Response
         })
         .collect();
 
-    let (tx, mut rx) = mpsc::channel::<Reply>(STREAM_BACKLOG);
+    let (delivery, worker_observation) = if let Some(observation) = observation {
+        let evidence = ReplyEvidence::for_ticket(observation.ticket);
+        let (delivery, sender) = observation.response_delivery();
+        (Some(delivery), Some((evidence, sender)))
+    } else {
+        (None, None)
+    };
+
+    let (tx, mut rx) = mpsc::channel::<QueuedReply>(STREAM_BACKLOG);
 
     // The pipeline retains bounded backpressure. Its send wait also observes
     // the same cancellation and absolute deadline as the upstream request.
@@ -729,10 +846,7 @@ async fn chat(State(state): State<AppState>, request: Request<Body>) -> Response
     let worker = tokio::task::spawn_blocking(move || {
         let _worker_permit = worker_permit;
         let _in_flight = in_flight;
-        let mut observation = verification.map(|(tracker, ticket)| {
-            let evidence = ReplyEvidence::for_ticket(ticket);
-            (tracker, ticket, evidence)
-        });
+        let mut observation = worker_observation;
         let mut delivered = true;
         let record = gateway.chat_scoped_inner(
             &ctx,
@@ -744,16 +858,17 @@ async fn chat(State(state): State<AppState>, request: Request<Body>) -> Response
             &body,
             true,
             &mut |reply| {
-                if let Some((_, _, evidence)) = &mut observation {
-                    evidence.observe(&reply);
-                }
-                let accepted = runtime.block_on(send_reply(&ctx, &tx, reply));
+                let terminal = observation
+                    .as_mut()
+                    .is_some_and(|(evidence, _)| evidence.observe(&reply));
+                let accepted =
+                    runtime.block_on(send_reply(&ctx, &tx, QueuedReply { reply, terminal }));
                 delivered &= accepted;
                 accepted
             },
         );
-        if let Some((tracker, ticket, evidence)) = observation {
-            tracker.finish(ticket, Instant::now(), evidence.result(&record, delivered));
+        if let Some((evidence, sender)) = observation {
+            let _ = sender.send(evidence.result(&record, delivered));
         }
     });
 
@@ -765,41 +880,65 @@ async fn chat(State(state): State<AppState>, request: Request<Body>) -> Response
         cancel_on_drop,
         scoped.canonical_path,
         &response_token,
+        delivery,
     )
 }
 
+fn response_chunk(reply: Reply) -> Bytes {
+    match reply {
+        Reply::Chunk(data) => Bytes::from(data),
+        // A second Begin* would be a pipeline bug. Preserve the body framing.
+        Reply::BeginJson(_) | Reply::BeginStream => Bytes::new(),
+    }
+}
+
 fn worker_response(
-    first: Option<Reply>,
-    rx: mpsc::Receiver<Reply>,
+    first: Option<QueuedReply>,
+    rx: mpsc::Receiver<QueuedReply>,
     cancel_on_drop: Option<CancelOnDrop>,
     path: &str,
     response_token: &CancelToken,
+    delivery: Option<oneshot::Sender<()>>,
 ) -> Response {
     match first {
-        Some(Reply::BeginJson(reply)) => {
+        Some(QueuedReply { reply: Reply::BeginJson(reply), terminal }) => {
+            let body = if let Some(delivery) = delivery {
+                Body::from_stream(VerifiedResponseBody {
+                    first: Some((Bytes::from(reply.body), terminal)),
+                    rx,
+                    cancel_on_drop: cancel_on_drop.expect("request cancellation guard is present"),
+                    acknowledge: Some(delivery),
+                })
+            } else {
+                Body::from(reply.body)
+            };
             Response::builder()
                 .status(StatusCode::from_u16(reply.status).unwrap_or(StatusCode::BAD_GATEWAY))
                 .header(header::CONTENT_TYPE, "application/json")
-                .body(Body::from(reply.body))
+                .body(body)
                 .expect("a rendered response builds")
         }
-        Some(Reply::BeginStream) => {
+        Some(QueuedReply { reply: Reply::BeginStream, .. }) => {
             let cancel_on_drop = cancel_on_drop
                 .expect("request cancellation guard is present");
-            let chunks = ReceiverStream::new(rx).map(move |reply| {
-                let _keep_guard_alive = &cancel_on_drop;
-                Ok::<Bytes, Infallible>(match reply {
-                    Reply::Chunk(data) => Bytes::from(data),
-                    // A second Begin* would be a pipeline bug; starve it
-                    // rather than corrupt the stream.
-                    Reply::BeginJson(_) | Reply::BeginStream => Bytes::new(),
+            let body = if let Some(delivery) = delivery {
+                Body::from_stream(VerifiedResponseBody {
+                    first: None,
+                    rx,
+                    cancel_on_drop,
+                    acknowledge: Some(delivery),
                 })
-            });
+            } else {
+                Body::from_stream(ReceiverStream::new(rx).map(move |reply| {
+                    let _keep_guard_alive = &cancel_on_drop;
+                    Ok::<Bytes, Infallible>(response_chunk(reply.reply))
+                }))
+            };
             Response::builder()
                 .status(StatusCode::OK)
                 .header(header::CONTENT_TYPE, "text/event-stream")
                 .header(header::CACHE_CONTROL, "no-cache")
-                .body(Body::from_stream(chunks))
+                .body(body)
                 .expect("a stream response builds")
         }
         None if response_token.is_cancelled() => bounded_refusal(
@@ -813,7 +952,7 @@ fn worker_response(
             "request stopped before the response started",
         ),
         // The worker died before answering; its panic is in the logs.
-        Some(Reply::Chunk(_)) | None => Response::builder()
+        Some(QueuedReply { reply: Reply::Chunk(_), .. }) | None => Response::builder()
             .status(StatusCode::INTERNAL_SERVER_ERROR)
             .header(header::CONTENT_TYPE, "application/json")
             .body(Body::from(
@@ -843,15 +982,18 @@ mod tests {
             super::send_reply(
                 &ctx,
                 &tx,
-                crate::gateway::Reply::BeginJson(crate::gateway::JsonReply {
-                    status: 503,
-                    body: "{}".to_owned(),
-                })
+                super::QueuedReply {
+                    reply: crate::gateway::Reply::BeginJson(crate::gateway::JsonReply {
+                        status: 503,
+                        body: "{}".to_owned(),
+                    }),
+                    terminal: false,
+                }
             )
             .await
         );
         assert!(
-            matches!(rx.recv().await, Some(crate::gateway::Reply::BeginJson(reply)) if reply.status == 503)
+            matches!(rx.recv().await, Some(super::QueuedReply { reply: crate::gateway::Reply::BeginJson(reply), .. }) if reply.status == 503)
         );
     }
 
@@ -897,14 +1039,28 @@ mod tests {
                 Duration::from_secs(1),
             );
             let (tx, _rx) = tokio::sync::mpsc::channel(1);
-            tx.send(crate::gateway::Reply::BeginStream).await.unwrap();
+            assert!(
+                tx.send(super::QueuedReply {
+                    reply: crate::gateway::Reply::BeginStream,
+                    terminal: false
+                })
+                .await
+                .is_ok()
+            );
             if drain {
                 root.cancel_with(crate::cancel::CancelReason::ServerDrain);
             }
             assert!(
                 !tokio::time::timeout(
                     Duration::from_millis(200),
-                    super::send_reply(&ctx, &tx, crate::gateway::Reply::BeginStream)
+                    super::send_reply(
+                        &ctx,
+                        &tx,
+                        super::QueuedReply {
+                            reply: crate::gateway::Reply::BeginStream,
+                            terminal: false
+                        }
+                    )
                 )
                 .await
                 .expect("stalled downstream must release the worker")
@@ -1033,3 +1189,7 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "agent_verification_http_tests.rs"]
+mod agent_verification_http_tests;

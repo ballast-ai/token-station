@@ -19,7 +19,7 @@ pub(crate) fn begin_agent_verification(
     agent_id: String,
 ) -> Option<u64> {
     let inner = state.0.lock().unwrap();
-    running_agent_verification(&inner)?.begin(&agent_id, Instant::now())
+    running_agent_verification(&inner)?.begin(&agent_id)
 }
 
 #[tauri::command]
