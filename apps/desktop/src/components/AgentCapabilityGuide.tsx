@@ -24,10 +24,9 @@ export default function AgentCapabilityGuide({ route, directTargetLabel }: { rou
         <dt className="sr-only">{copy("Routing source", "路由来源", "路由來源", "ルーティングソース")}</dt>
         <dd className="agent-detail-label">{source}</dd>
       </div>
-      <div className="agent-capability-target">
+      <div>
         <dt className="sr-only">{copy("Configured target", "配置目标", "設定目標", "設定対象")}</dt>
         <dd>
-          <span aria-hidden="true">·</span>
           {direct ? <code className="agent-detail-value">{target}</code> : <span className="agent-detail-help">{target}</span>}
         </dd>
       </div>

@@ -2537,9 +2537,6 @@ body[data-first-run-guide-active="true"] [data-onboarding-floating="true"] {
   min-width: 0;
   max-width: 360px;
   overflow: visible;
-  color: var(--muted);
-  font-size: 10px;
-  line-height: 1.4;
   text-align: right;
   text-overflow: clip;
   white-space: normal;

@@ -1,4 +1,4 @@
-import { render, screen } from "@testing-library/react";
+import { render, screen, within } from "@testing-library/react";
 import { describe, expect, it } from "vitest";
 import type { AgentRouteView } from "../api";
 import AgentCapabilityGuide from "./AgentCapabilityGuide";
@@ -19,12 +19,15 @@ describe("Agent route guidance", () => {
   });
 
   it("does not mistake inherited tiers for full route inheritance", () => {
+    const model = "long-context-desktop-routing-validation-example-preview";
     render(<AgentCapabilityGuide route={{
-      ...route, inherits_global: false, direct_target: { upstream: "kimi", model: "kimi-k3" },
+      ...route, inherits_global: false, direct_target: { upstream: "kimi", model },
     }} />);
-    expect(screen.getByText("独立路由")).toBeInTheDocument();
-    expect(screen.getByText("kimi / kimi-k3")).toBeInTheDocument();
-    expect(screen.queryByText("跟随全局")).not.toBeInTheDocument();
+    const routing = screen.getByLabelText("路由配置");
+    expect(within(routing).getByText("独立路由")).toBeInTheDocument();
+    expect(within(routing).getByText(`kimi / ${model}`, { selector: "code" })).toBeInTheDocument();
+    expect(within(routing).queryByText("跟随全局")).not.toBeInTheDocument();
+    expect(routing).not.toHaveTextContent("·");
   });
 
   it("does not claim a target when a direct configuration is incomplete", () => {

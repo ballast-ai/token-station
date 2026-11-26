@@ -1,7 +1,7 @@
 .agent-capability-route {
-  display: flex;
+  display: grid;
   grid-column: 1 / -1;
-  flex-wrap: wrap;
+  grid-template-columns: fit-content(40%) minmax(0, 1fr);
   align-items: baseline;
   gap: 2px 8px;
   min-width: 0;
@@ -10,27 +10,10 @@
 
 .agent-capability-route > div {
   min-width: 0;
-  max-width: 100%;
 }
 
 .agent-capability-route dd {
   margin: 0;
   overflow-wrap: anywhere;
   user-select: text;
-}
-
-.agent-capability-target dd {
-  display: flex;
-  align-items: baseline;
-  gap: 8px;
-
-}
-
-.agent-capability-target dd > :not([aria-hidden]) {
-  min-width: 0;
-}
-
-.agent-capability-target dd > [aria-hidden="true"] {
-  flex-shrink: 0;
-  color: var(--muted);
 }

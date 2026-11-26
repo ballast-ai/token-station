@@ -945,7 +945,7 @@ export default function AgentRoutePage({
         <div className="agent-connect-box">
           <div className="agent-connect-status">
             <span className={`status-chip ${status.tone}`}>{status.label}</span>
-            <small title={status.detail}>{status.detail}</small>
+            <small className="agent-detail-help" title={status.detail}>{status.detail}</small>
           </div>
           <div className="agent-connect-actions">
           <InstallationPicker
