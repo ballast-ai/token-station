@@ -645,19 +645,10 @@ impl Gateway {
         let mut pending = Vec::new();
 
         loop {
-            if ctx.is_cancelled() {
-                if let Some(error) = Self::lifecycle_cancellation(ctx) {
-                    if !committed {
-                        return Err(error);
-                    }
-                    record.error_code = Some(error.code);
-                    record.status = error.http_status;
-                    return Ok(StreamOutcome::FailedAfterPartial);
-                }
-                if !committed {
-                    Self::emit_cancelled(emit);
-                }
-                return Ok(StreamOutcome::ClientCancelled);
+            if let Some(outcome) =
+                Self::responses_stream_cancellation(ctx, committed, &tap, emit, record)
+            {
+                return outcome;
             }
 
             match reader.read(&mut buffer) {
@@ -666,23 +657,12 @@ impl Gateway {
                         let tail = String::from_utf8_lossy(&pending).into_owned();
                         tap.observe(&tail);
                         if !emit(Reply::Chunk(tail)) {
-                            return Ok(StreamOutcome::ClientCancelled);
+                            return Ok(Self::responses_stream_disconnect(ctx, &tap, record));
                         }
                     }
                     tap.finish();
-                    if let Some(usage) = tap.usage {
-                        record.usage = Some(usage);
-                    }
-                    if let Some(terminal) = tap.terminal {
-                        if terminal == ResponsesTerminal::Failed {
-                            if tap.terminal_reports_both_token_counts && !tap.abandoned {
-                                ctx.mark_reported_terminal_usage();
-                            }
-                            record.error_code = Some(ErrorCode::UpstreamUnavailable);
-                            record.status = 502;
-                            return Ok(StreamOutcome::FailedAfterPartial);
-                        }
-                        return Ok(StreamOutcome::Complete);
+                    if let Some(outcome) = Self::settle_responses_terminal(ctx, &tap, record) {
+                        return Ok(outcome);
                     }
                     let error = ErrorEnvelope::new(
                         ErrorCode::TransportTruncated,
@@ -727,23 +707,14 @@ impl Gateway {
                     committed = true;
                     tap.observe(&chunk);
                     if !emit(Reply::Chunk(chunk)) {
-                        return Ok(StreamOutcome::ClientCancelled);
+                        return Ok(Self::responses_stream_disconnect(ctx, &tap, record));
                     }
                 }
                 Err(_) => {
-                    if ctx.is_cancelled() {
-                        if let Some(error) = Self::lifecycle_cancellation(ctx) {
-                            if !committed {
-                                return Err(error);
-                            }
-                            record.error_code = Some(error.code);
-                            record.status = error.http_status;
-                            return Ok(StreamOutcome::FailedAfterPartial);
-                        }
-                        if !committed {
-                            Self::emit_cancelled(emit);
-                        }
-                        return Ok(StreamOutcome::ClientCancelled);
+                    if let Some(outcome) =
+                        Self::responses_stream_cancellation(ctx, committed, &tap, emit, record)
+                    {
+                        return outcome;
                     }
                     if std::time::Instant::now() >= attempt_deadline {
                         let error = ErrorEnvelope::new(
@@ -773,6 +744,64 @@ impl Gateway {
                 }
             }
         }
+    }
+
+    fn responses_stream_cancellation(
+        ctx: &RequestContext,
+        committed: bool,
+        tap: &ResponsesSseUsageTap,
+        emit: &mut dyn FnMut(Reply) -> bool,
+        record: &mut RequestRecord,
+    ) -> Option<Result<StreamOutcome, ErrorEnvelope>> {
+        if !ctx.is_cancelled() {
+            return None;
+        }
+        if let Some(error) = Self::lifecycle_cancellation(ctx) {
+            if !committed {
+                return Some(Err(error));
+            }
+            record.error_code = Some(error.code);
+            record.status = error.http_status;
+            return Some(Ok(StreamOutcome::FailedAfterPartial));
+        }
+        if !committed {
+            Self::emit_cancelled(emit);
+        }
+        Some(Ok(Self::responses_stream_disconnect(ctx, tap, record)))
+    }
+
+    fn responses_stream_disconnect(
+        ctx: &RequestContext,
+        tap: &ResponsesSseUsageTap,
+        record: &mut RequestRecord,
+    ) -> StreamOutcome {
+        if ctx.disconnected_after_terminal_delivery()
+            && let Some(outcome) = Self::settle_responses_terminal(ctx, tap, record)
+        {
+            outcome
+        } else {
+            StreamOutcome::ClientCancelled
+        }
+    }
+
+    fn settle_responses_terminal(
+        ctx: &RequestContext,
+        tap: &ResponsesSseUsageTap,
+        record: &mut RequestRecord,
+    ) -> Option<StreamOutcome> {
+        if let Some(usage) = tap.usage {
+            record.usage = Some(usage);
+        }
+        let terminal = tap.terminal?;
+        if terminal == ResponsesTerminal::Failed {
+            if tap.terminal_reports_both_token_counts && !tap.abandoned {
+                ctx.mark_reported_terminal_usage();
+            }
+            record.error_code = Some(ErrorCode::UpstreamUnavailable);
+            record.status = 502;
+            return Some(StreamOutcome::FailedAfterPartial);
+        }
+        Some(StreamOutcome::Complete)
     }
 
     pub(super) fn curate_responses_headers(

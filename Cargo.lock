@@ -2944,6 +2944,7 @@ dependencies = [
  "clap",
  "getrandom 0.4.3",
  "html5ever",
+ "http-body-util",
  "jsonwebtoken",
  "libc",
  "pdf-extract",

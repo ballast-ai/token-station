@@ -37,12 +37,20 @@ async fn authenticated_upload_refusals_report_a_closed_result() {
             Failure::BodyTooLarge,
         ),
         (
+            Body::from_stream(tokio_stream::iter([
+                Ok(Bytes::from_static(b"{")),
+                Err(std::io::Error::from(std::io::ErrorKind::UnexpectedEof)),
+            ])),
+            StatusCode::BAD_REQUEST,
+            Failure::Cancelled,
+        ),
+        (
             Body::from_stream(tokio_stream::wrappers::ReceiverStream::new(receiver)),
             StatusCode::REQUEST_TIMEOUT,
             Failure::UploadTimeout,
         ),
     ] {
-        let ctx = RequestContext::new(&root, Duration::from_millis(10), Duration::from_secs(1));
+        let ctx = RequestContext::new(&root, Duration::from_secs(5), Duration::from_secs(1));
         let (tracker, id, observation) = observation();
         let result = receive_observed_body(&ctx, body, &mut Some(observation)).await;
         assert_eq!(result.unwrap_err(), status);

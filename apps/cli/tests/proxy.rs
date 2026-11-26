@@ -765,13 +765,17 @@ fn start_native_responses_proxy_with_vision(
     key_file: &Path,
     vision: bool,
 ) -> Proxy {
+    spawn_proxy(&native_responses_config(upstream, key_file, vision))
+}
+
+fn native_responses_config(upstream: &MockUpstream, key_file: &Path, vision: bool) -> ClientConfig {
     static SEQ: AtomicUsize = AtomicUsize::new(0);
     let data_dir = std::env::temp_dir().join(format!(
         "ts-native-responses-{}-{}",
         std::process::id(),
         SEQ.fetch_add(1, Ordering::SeqCst)
     ));
-    let config: ClientConfig = serde_json::from_value(json!({
+    serde_json::from_value(json!({
         "version": 1,
         "server": { "listen": "127.0.0.1:0" },
         "data": { "dir": data_dir, "metrics": true },
@@ -803,8 +807,7 @@ fn start_native_responses_proxy_with_vision(
             "default_pool": "main"
         }
     }))
-    .expect("native Responses config parses");
-    spawn_proxy(&config)
+    .expect("native Responses config parses")
 }
 
 fn start_mixed_responses_proxy(
@@ -1014,6 +1017,16 @@ fn spawn_proxy_inner_with_semantic(
     body_log: bool,
     semantic: Option<Arc<token_station_cli::semantic::SemanticController>>,
 ) -> Proxy {
+    spawn_proxy_fixture(config, body_log, semantic, None, |state| state)
+}
+
+fn spawn_proxy_fixture(
+    config: &ClientConfig,
+    body_log: bool,
+    semantic: Option<Arc<token_station_cli::semantic::SemanticController>>,
+    test_recorder: Option<Box<dyn token_station_metrics::Recorder>>,
+    set_up_state: impl FnOnce(server::AppState) -> server::AppState,
+) -> Proxy {
     // Fixtures deserialize straight into `ClientConfig`, which skips the
     // validation `ClientConfig::load` runs. Without this a test can prove
     // behaviour for a shape the product refuses to start on — one already did,
@@ -1037,6 +1050,7 @@ fn spawn_proxy_inner_with_semantic(
                 .expect("store opens"),
         ));
     }
+    sinks.extend(test_recorder);
     let recorder = Arc::new(token_station_cli::filelog::Recorders(sinks));
     let mut gateway =
         Gateway::new_with_provider_runtime(config, recorder, runtime.handle().clone())
@@ -1063,6 +1077,7 @@ fn spawn_proxy_inner_with_semantic(
                 .expect("admin snapshot compiles"),
         ),
     );
+    let state = set_up_state(state);
     let control = state.control.clone();
 
     let listener = TcpListener::bind("127.0.0.1:0").expect("loopback binds");
@@ -1109,6 +1124,18 @@ fn start_native_anthropic_proxy_with_capabilities(
     tool_state: &str,
     vision: bool,
 ) -> Proxy {
+    spawn_proxy(&native_anthropic_config(
+        upstream, key_file, direct, tool_state, vision,
+    ))
+}
+
+fn native_anthropic_config(
+    upstream: &MockUpstream,
+    key_file: &Path,
+    direct: bool,
+    tool_state: &str,
+    vision: bool,
+) -> ClientConfig {
     static SEQ: AtomicUsize = AtomicUsize::new(0);
     let data_dir = std::env::temp_dir().join(format!(
         "ts-native-proxy-{}-{}",
@@ -1156,8 +1183,7 @@ fn start_native_anthropic_proxy_with_capabilities(
             "direct_target": { "upstream": "deepseek_native", "model": "deepseek-chat" }
         });
     }
-    let config: ClientConfig = serde_json::from_value(config).expect("native config parses");
-    spawn_proxy(&config)
+    serde_json::from_value(config).expect("native config parses")
 }
 
 /// A native Anthropic upstream with a store-backed credential. South can carry
@@ -10452,6 +10478,183 @@ fn a_permanently_invalid_native_stream_fails_closed_without_buffering_forever() 
         "rejecting the stream drops the upstream reader"
     );
     mock.finish_hanging();
+    std::fs::remove_file(key).ok();
+}
+
+fn spawn_verifying_proxy(
+    config: &ClientConfig,
+    scope: &str,
+    test_recorder: Option<Box<dyn token_station_metrics::Recorder>>,
+) -> (Proxy, server::AppState, u64) {
+    let mut observed = None;
+    let proxy = spawn_proxy_fixture(config, false, None, test_recorder, |state| {
+        let state = state.with_running_revision(1);
+        let id = state.agent_verification().unwrap().begin(scope).unwrap();
+        observed = Some((state.clone(), id));
+        state
+    });
+    let (state, id) = observed.expect("verification was configured");
+    (proxy, state, id)
+}
+
+fn assert_verified(state: &server::AppState, scope: &str, id: u64, deadline: Instant) {
+    use token_station_cli::agent_verification::AgentVerificationStatus as Status;
+
+    let tracker = state.agent_verification().unwrap();
+    loop {
+        let status = tracker.status(scope, id, Instant::now());
+        if status != Status::Waiting {
+            assert!(matches!(status, Status::Succeeded { .. }), "{status:?}");
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the observed attempt did not settle"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+#[test]
+fn native_streams_settle_when_the_client_closes_after_the_terminal() {
+    use std::io::{BufRead, BufReader};
+
+    let anthropic = concat!(
+        "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\nconnection: close\r\n\r\n",
+        "data: {\"type\":\"message_start\",\"message\":{\"type\":\"message\"}}\n\n",
+        "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"ok\"}}\n\n",
+        "data: {\"type\":\"content_block_stop\",\"index\":0}\n\n",
+        "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"}}\n\n",
+        "data: {\"type\":\"message_stop\"}\n\n"
+    );
+    let responses = concat!(
+        "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\nconnection: close\r\n\r\n",
+        "data: {\"type\":\"response.created\",\"response\":{\"status\":\"in_progress\"}}\n\n",
+        "data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",",
+        "\"output\":[{\"type\":\"message\",\"content\":[{\"type\":\"output_text\",\"text\":\"ok\"}]}]}}\n\n",
+    );
+    let key = key_file("native-terminal-close", "sk-test-only");
+    let anthropic_request = {
+        let mut turn = native_server_tool_turn();
+        turn["stream"] = json!(true);
+        turn
+    };
+    let responses_request = json!({
+        "model": "auto", "input": "Reply with ok.",
+        "tools": [{"type": "web_search"}], "stream": true
+    });
+    for (scope, path, wire, turn, terminal) in [
+        (
+            "claude-code",
+            "messages",
+            anthropic,
+            anthropic_request,
+            "message_stop",
+        ),
+        (
+            "codex",
+            "responses",
+            responses,
+            responses_request,
+            "response.completed",
+        ),
+    ] {
+        let mock = MockUpstream::start_hanging_with_prefix(wire.as_bytes());
+        let config = if scope == "claude-code" {
+            native_anthropic_config(&mock, &key, true, "verified", false)
+        } else {
+            native_responses_config(&mock, &key, false)
+        };
+        let (proxy, state, id) = spawn_verifying_proxy(&config, scope, None);
+        let agent = ureq::Agent::new_with_config(
+            ureq::Agent::config_builder()
+                .timeout_global(Some(Duration::from_secs(3)))
+                .build(),
+        );
+        let mut response = agent
+            .post(format!("{}/agents/{scope}/v1/{path}", proxy.url))
+            .header("authorization", &format!("Bearer {}", proxy.virtual_key))
+            .header("anthropic-version", "2023-06-01")
+            .send(&turn.to_string())
+            .expect("native stream starts");
+        {
+            let body = BufReader::new(response.body_mut().as_reader());
+            let mut lines = body.lines();
+            assert!(
+                lines
+                    .by_ref()
+                    .any(|line| line.expect("stream line").contains(terminal))
+            );
+            assert_eq!(lines.next().unwrap().unwrap(), "");
+        }
+        // The fixture keeps upstream HTTP open. The client closes on the SSE terminal.
+        drop(response);
+        let deadline = Instant::now() + Duration::from_secs(3);
+        assert_verified(&state, scope, id, deadline);
+        while !mock.peer_closed.load(Ordering::SeqCst) {
+            assert!(Instant::now() < deadline, "the upstream read did not close");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        mock.finish_hanging();
+    }
+    std::fs::remove_file(key).ok();
+}
+
+#[test]
+fn observed_json_finishes_and_verifies_before_metrics_persistence_returns() {
+    use std::sync::mpsc;
+    use token_station_metrics::{Recorder, RequestRecord};
+
+    struct BlockingRecorder {
+        entered: mpsc::Sender<()>,
+        release: Mutex<mpsc::Receiver<()>>,
+    }
+
+    impl Recorder for BlockingRecorder {
+        fn record(&self, _: &RequestRecord) {
+            let _ = self.entered.send(());
+            let _ = self
+                .release
+                .lock()
+                .unwrap()
+                .recv_timeout(Duration::from_secs(8));
+        }
+    }
+
+    let (entered, recording) = mpsc::channel();
+    let (release, blocked) = mpsc::channel();
+    let recorder = BlockingRecorder {
+        entered,
+        release: Mutex::new(blocked),
+    };
+    let payload = json!({
+        "status": "completed",
+        "output": [{"type": "message", "content": [{"type": "output_text", "text": "ok"}]}]
+    })
+    .to_string();
+    let mock = MockUpstream::start(vec![vec![http_json(200, &payload)]]);
+    let key = key_file("observed-json-persistence", "sk-test-only");
+    let config = native_responses_config(&mock, &key, false);
+    let (proxy, state, id) = spawn_verifying_proxy(&config, "codex", Some(Box::new(recorder)));
+    let agent = ureq::Agent::new_with_config(
+        ureq::Agent::config_builder()
+            .timeout_global(Some(Duration::from_secs(4)))
+            .build(),
+    );
+    let request = json!({
+        "model": "auto", "input": "Reply with ok.", "tools": [{"type": "web_search"}]
+    });
+    let response = agent
+        .post(format!("{}/agents/codex/v1/responses", proxy.url))
+        .header("authorization", &format!("Bearer {}", proxy.virtual_key))
+        .send(&request.to_string())
+        .expect("native JSON response starts");
+    recording
+        .recv_timeout(Duration::from_secs(3))
+        .expect("the recorder started");
+    assert_eq!(response.into_body().read_to_string().unwrap(), payload);
+    assert_verified(&state, "codex", id, Instant::now() + Duration::from_secs(1));
+    release.send(()).expect("recording was still blocked");
     std::fs::remove_file(key).ok();
 }
 

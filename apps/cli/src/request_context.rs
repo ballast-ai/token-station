@@ -10,7 +10,8 @@
 
 use std::collections::BTreeMap;
 use std::io::{self, Write};
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use crate::bodylog::{
@@ -26,6 +27,7 @@ pub struct RequestContext {
     deadline: Instant,
     per_attempt_timeout: Duration,
     upstream_response_limit: Option<u64>,
+    terminal_delivered: Option<Arc<AtomicBool>>,
     http_trace: Mutex<Option<HttpTraceCapture>>,
     tool_aliases: Mutex<BTreeMap<String, String>>,
     accounting: Mutex<AttemptAccounting>,
@@ -204,6 +206,7 @@ impl RequestContext {
             deadline: Instant::now() + total,
             per_attempt_timeout: per_attempt,
             upstream_response_limit: None,
+            terminal_delivered: None,
             http_trace: Mutex::new(None),
             tool_aliases: Mutex::new(BTreeMap::new()),
             error_diagnostic: Mutex::new(None),
@@ -256,6 +259,18 @@ impl RequestContext {
         self.cancel
             .cancel_reason()
             .or_else(|| self.remaining().is_zero().then_some(CancelReason::Deadline))
+    }
+
+    pub(crate) fn track_terminal_delivery(&mut self, delivered: Arc<AtomicBool>) {
+        self.terminal_delivered = Some(delivered);
+    }
+
+    pub(crate) fn disconnected_after_terminal_delivery(&self) -> bool {
+        self.cancel_reason() == Some(CancelReason::ClientDisconnect)
+            && self
+                .terminal_delivered
+                .as_ref()
+                .is_some_and(|delivered| delivered.load(Ordering::Acquire))
     }
 
     /// Time left before the overall deadline (zero once it has passed).

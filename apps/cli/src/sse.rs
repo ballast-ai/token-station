@@ -5,7 +5,7 @@
 
 use token_station_protocol::{ErrorCode, ErrorEnvelope};
 
-const MAX_SSE_FRAME_BYTES: usize = 1024 * 1024;
+pub(crate) const MAX_SSE_FRAME_BYTES: usize = 1024 * 1024;
 
 #[derive(Default)]
 pub(crate) struct SseFrameDecoder {

@@ -395,6 +395,66 @@ fn claude_requires_complete_indexed_content_blocks() {
 }
 
 #[test]
+fn codex_only_credits_output_in_the_completed_response() {
+    for output in [json!([]), response()["output"].clone()] {
+        let has_output = output.as_array().is_some_and(|items| !items.is_empty());
+        let mut evidence = ReplyEvidence::new(Scope::Codex);
+        evidence.observe(&event(&json!({
+            "type": "response.output_text.delta", "item_id": "msg_fixture", "delta": "ok"
+        })));
+        evidence.observe(&event(&json!({
+            "type": "response.completed", "response": {"status": "completed", "output": output}
+        })));
+        assert_eq!(
+            matches!(
+                evidence.result(&terminal_record(), true),
+                Status::Succeeded { .. }
+            ),
+            has_output
+        );
+    }
+}
+
+#[test]
+fn claude_tool_arguments_must_form_an_object_at_block_close() {
+    let tool = json!({
+        "type": "content_block_start", "index": 0,
+        "content_block": {"type": "tool_use", "id": "call", "name": "lookup", "input": {}}
+    });
+    let delta = |fragment: &str| {
+        json!({
+            "type": "content_block_delta", "index": 0,
+            "delta": {"type": "input_json_delta", "partial_json": fragment}
+        })
+    };
+    let stop = json!({"type": "content_block_stop", "index": 0});
+    for invalid in [r#"{"query":"#, r#"["query"]"#] {
+        assert_eq!(
+            claude_stream(&[tool.clone(), delta(invalid), stop.clone()], "tool_use"),
+            Status::Failed {
+                reason: Failure::Incomplete
+            }
+        );
+    }
+    assert!(matches!(
+        claude_stream(
+            &[
+                tool.clone(),
+                delta(r#"{"query":"#),
+                delta(r#""ok"}"#),
+                stop.clone()
+            ],
+            "tool_use"
+        ),
+        Status::Succeeded { .. }
+    ));
+    assert!(matches!(
+        claude_stream(&[tool, stop], "tool_use"),
+        Status::Succeeded { .. }
+    ));
+}
+
+#[test]
 fn failure_explanation_contains_a_closed_reason_only() {
     let mut record = terminal_record();
     record.status = 401;

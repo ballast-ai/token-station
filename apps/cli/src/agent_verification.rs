@@ -11,7 +11,7 @@ use token_station_metrics::RequestRecord;
 use token_station_protocol::{ErrorCode, StreamOutcome};
 
 use crate::gateway::Reply;
-use crate::sse::SseFrameDecoder;
+use crate::sse::{MAX_SSE_FRAME_BYTES, SseFrameDecoder};
 
 const OBSERVATION_WINDOW: Duration = Duration::from_mins(1);
 static NEXT_OBSERVATION: AtomicU64 = AtomicU64::new(1);
@@ -231,7 +231,13 @@ enum ReplyState {
 }
 
 enum ClaudeBlock {
-    Open { text: bool, usable: bool },
+    Text(bool),
+    Tool {
+        valid_id_and_name: bool,
+        initial_input_is_object: bool,
+        arguments: String,
+    },
+    Other,
     Closed,
 }
 
@@ -240,6 +246,7 @@ pub(crate) struct ReplyEvidence {
     frames: Option<SseFrameDecoder>,
     output: bool,
     claude_blocks: BTreeMap<u64, ClaudeBlock>,
+    claude_argument_bytes: usize,
     state: ReplyState,
 }
 
@@ -250,6 +257,7 @@ impl ReplyEvidence {
             frames: Some(SseFrameDecoder::default()),
             output: false,
             claude_blocks: BTreeMap::new(),
+            claude_argument_bytes: 0,
             state: ReplyState::Pending,
         }
     }
@@ -304,7 +312,7 @@ impl ReplyEvidence {
                 }
             }
             Scope::Codex => {
-                self.output |= has_item(&document["output"], codex_output);
+                self.output = has_item(&document["output"], codex_output);
                 self.state = match document["status"].as_str() {
                     Some("completed") => ReplyState::Complete,
                     Some("failed") => ReplyState::Invalid,
@@ -342,7 +350,6 @@ impl ReplyEvidence {
             _ => match self.scope {
                 Scope::ClaudeCode => self.claude_event(&event),
                 Scope::Codex => match event["type"].as_str() {
-                    Some("response.output_text.delta") => self.output |= nonempty(&event["delta"]),
                     Some("response.completed") => self.document(&event["response"]),
                     Some("response.incomplete") => self.state = ReplyState::Incomplete,
                     _ => {}
@@ -399,26 +406,61 @@ impl ReplyEvidence {
                 return false;
             };
             let block = &event["content_block"];
-            entry.insert(ClaudeBlock::Open {
-                text: block["type"] == "text",
-                usable: claude_output(block),
+            entry.insert(match block["type"].as_str() {
+                Some("text") => ClaudeBlock::Text(nonempty(&block["text"])),
+                Some("tool_use") => ClaudeBlock::Tool {
+                    valid_id_and_name: nonempty(&block["id"]) && nonempty(&block["name"]),
+                    initial_input_is_object: block["input"].is_object(),
+                    arguments: String::new(),
+                },
+                _ => ClaudeBlock::Other,
             });
             return true;
         }
         let Some(block) = self.claude_blocks.get_mut(&index) else {
             return false;
         };
-        let ClaudeBlock::Open { text, usable } = block else {
-            return false;
-        };
         if kind == "content_block_stop" {
-            self.output |= *usable;
-            *block = ClaudeBlock::Closed;
-        } else if event["delta"]["type"] == "text_delta" {
-            if !*text || !event["delta"]["text"].is_string() {
-                return false;
+            match std::mem::replace(block, ClaudeBlock::Closed) {
+                ClaudeBlock::Text(usable) => self.output |= usable,
+                ClaudeBlock::Tool {
+                    valid_id_and_name,
+                    initial_input_is_object,
+                    arguments,
+                } => {
+                    self.claude_argument_bytes -= arguments.len();
+                    let valid_input = if arguments.is_empty() {
+                        initial_input_is_object
+                    } else {
+                        serde_json::from_str::<Value>(&arguments)
+                            .is_ok_and(|input| input.is_object())
+                    };
+                    if !valid_id_and_name || !valid_input {
+                        return false;
+                    }
+                    self.output = true;
+                }
+                ClaudeBlock::Other => {}
+                ClaudeBlock::Closed => return false,
             }
-            *usable |= nonempty(&event["delta"]["text"]);
+            return true;
+        }
+        let delta = &event["delta"];
+        match (block, delta["type"].as_str()) {
+            (ClaudeBlock::Text(usable), Some("text_delta")) if delta["text"].is_string() => {
+                *usable |= nonempty(&delta["text"]);
+            }
+            (ClaudeBlock::Tool { arguments, .. }, Some("input_json_delta"))
+                if let Some(fragment) = delta["partial_json"].as_str()
+                    && fragment.len() <= MAX_SSE_FRAME_BYTES - self.claude_argument_bytes =>
+            {
+                arguments.push_str(fragment);
+                self.claude_argument_bytes += fragment.len();
+            }
+            (ClaudeBlock::Closed, _)
+            | (_, Some("text_delta"))
+            | (ClaudeBlock::Tool { .. }, Some("input_json_delta")) => return false,
+            _ => {}
         }
         true
     }
@@ -509,7 +551,9 @@ fn claude_stop(reason: &Value) -> bool {
 fn claude_output(block: &Value) -> bool {
     match block["type"].as_str() {
         Some("text") => nonempty(&block["text"]),
-        Some("tool_use") => nonempty(&block["id"]) && nonempty(&block["name"]),
+        Some("tool_use") => {
+            nonempty(&block["id"]) && nonempty(&block["name"]) && block["input"].is_object()
+        }
         _ => false,
     }
 }

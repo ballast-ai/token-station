@@ -892,6 +892,7 @@ impl Gateway {
     fn raw_stream_cancellation(
         ctx: &RequestContext,
         committed: bool,
+        complete: bool,
         emit: &mut dyn FnMut(Reply) -> bool,
         record: &mut RequestRecord,
     ) -> Option<Result<StreamOutcome, ErrorEnvelope>> {
@@ -909,7 +910,15 @@ impl Gateway {
         if !committed {
             Self::emit_cancelled(emit);
         }
-        Some(Ok(StreamOutcome::ClientCancelled))
+        Some(Ok(Self::raw_stream_disconnect(ctx, complete)))
+    }
+
+    fn raw_stream_disconnect(ctx: &RequestContext, complete: bool) -> StreamOutcome {
+        if complete && ctx.disconnected_after_terminal_delivery() {
+            StreamOutcome::Complete
+        } else {
+            StreamOutcome::ClientCancelled
+        }
     }
 
     #[allow(clippy::too_many_lines)] // Raw relay owns one streaming lifecycle and its cleanup paths.
@@ -934,7 +943,9 @@ impl Gateway {
         // did not.
         let mut pending: Vec<u8> = Vec::new();
         loop {
-            if let Some(outcome) = Self::raw_stream_cancellation(ctx, committed, emit, record) {
+            if let Some(outcome) =
+                Self::raw_stream_cancellation(ctx, committed, tap.is_complete(), emit, record)
+            {
                 return outcome;
             }
             match reader.read(&mut buffer) {
@@ -945,7 +956,7 @@ impl Gateway {
                         let tail = String::from_utf8_lossy(&pending).into_owned();
                         tap.observe(&tail);
                         if !emit(Reply::Chunk(tail)) {
-                            return Ok(StreamOutcome::ClientCancelled);
+                            return Ok(Self::raw_stream_disconnect(ctx, tap.is_complete()));
                         }
                     }
                     tap.finish();
@@ -995,13 +1006,17 @@ impl Gateway {
                     committed = true;
                     tap.observe(&chunk);
                     if !emit(Reply::Chunk(chunk)) {
-                        return Ok(StreamOutcome::ClientCancelled);
+                        return Ok(Self::raw_stream_disconnect(ctx, tap.is_complete()));
                     }
                 }
                 Err(_) => {
-                    if let Some(outcome) =
-                        Self::raw_stream_cancellation(ctx, committed, emit, record)
-                    {
+                    if let Some(outcome) = Self::raw_stream_cancellation(
+                        ctx,
+                        committed,
+                        tap.is_complete(),
+                        emit,
+                        record,
+                    ) {
                         return outcome;
                     }
                     if std::time::Instant::now() >= attempt_deadline {
