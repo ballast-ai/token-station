@@ -8,8 +8,44 @@ use token_station_metrics::{
 use token_station_protocol::{ErrorCode, StreamOutcome};
 use token_station_router_core::RequestFeatures;
 
-use super::{AgentVerification, AgentVerificationStatus as Status, Failure, ReplyEvidence, Scope};
+use super::{
+    AgentVerification, AgentVerificationStatus as Status, Failure, ReplyEvidence as Parser, Scope,
+    SettledRequest, TerminalEvidence,
+};
 use crate::gateway::{JsonReply, Reply};
+
+struct ReplyEvidence {
+    parser: Parser,
+    terminal: Option<TerminalEvidence>,
+}
+
+impl ReplyEvidence {
+    fn new(scope: Scope) -> Self {
+        Self {
+            parser: Parser::new(scope),
+            terminal: None,
+        }
+    }
+
+    fn observe(&mut self, reply: &Reply) -> bool {
+        if let Some(terminal) = self.parser.observe(reply) {
+            assert!(self.terminal.replace(terminal).is_none());
+            true
+        } else {
+            false
+        }
+    }
+
+    fn result(self, record: &RequestRecord, delivered: bool) -> Status {
+        if delivered {
+            SettledRequest::from_record(record).result(self.terminal)
+        } else {
+            Status::Failed {
+                reason: Failure::Cancelled,
+            }
+        }
+    }
+}
 
 fn response() -> serde_json::Value {
     json!({"status":"completed","output":[{"type":"message","content":[
@@ -24,7 +60,7 @@ fn reply(value: &serde_json::Value) -> Reply {
     })
 }
 
-fn terminal_record() -> RequestRecord {
+pub(crate) fn terminal_record() -> RequestRecord {
     let mut record = RequestRecord::begin(0, "openai-responses");
     record.request_id = "req_fixture".to_owned();
     record.status = 200;
@@ -302,6 +338,8 @@ fn expired_observation_keeps_the_failure_and_refuses_new_requests() {
 #[test]
 fn codex_accepts_completed_tool_only_responses_from_the_adapter() {
     for tool in [
+        json!({"type":"function_call","call_id":"function","name":"lookup","arguments":"{}"}),
+        json!({"type":"custom_tool_call","call_id":"custom","name":"edit","input":"plain text"}),
         json!({"type":"local_shell_call","call_id":"shell","action":{"type":"exec","command":["pwd"]}}),
         json!({"type":"tool_search_call","id":"search","arguments":{"query":"tool"}}),
     ] {
@@ -469,4 +507,85 @@ fn failure_explanation_contains_a_closed_reason_only() {
         value,
         json!({"status":"failed","reason":"provider_authentication"})
     );
+}
+
+#[test]
+fn malformed_client_tools_invalidate_mixed_output() {
+    let text = json!({"type":"text","text":"ok"});
+    let claude = |input| {
+        json!({
+            "type":"message","stop_reason":"tool_use",
+            "content":[text, {"type":"tool_use","id":"call","name":"lookup","input":input}]
+        })
+    };
+    for (document, valid) in [(claude(json!("invalid")), false), (claude(json!({})), true)] {
+        let mut evidence = ReplyEvidence::new(Scope::ClaudeCode);
+        evidence.observe(&reply(&document));
+        assert_eq!(
+            matches!(
+                evidence.result(&terminal_record(), true),
+                Status::Succeeded { .. }
+            ),
+            valid
+        );
+    }
+    for (arguments, valid) in [
+        (None, false),
+        (Some(json!("[1]")), false),
+        (Some(json!("{")), false),
+        (Some(json!({})), false),
+        (Some(json!("{\"query\":\"ok\"}")), true),
+    ] {
+        let mut tool = json!({"type":"function_call","name":"lookup","call_id":"call"});
+        if let Some(arguments) = arguments {
+            tool["arguments"] = arguments;
+        }
+        let mut document = response();
+        document["output"].as_array_mut().unwrap().push(tool);
+        let mut evidence = ReplyEvidence::new(Scope::Codex);
+        evidence.observe(&reply(&document));
+        assert_eq!(
+            matches!(
+                evidence.result(&terminal_record(), true),
+                Status::Succeeded { .. }
+            ),
+            valid
+        );
+    }
+}
+
+#[test]
+fn codex_validates_function_arguments_in_the_sse_terminal() {
+    for arguments in [None, Some("{}")] {
+        let mut tool = json!({"type":"function_call","name":"lookup","call_id":"call"});
+        if let Some(arguments) = arguments {
+            tool["arguments"] = json!(arguments);
+        }
+        let mut evidence = ReplyEvidence::new(Scope::Codex);
+        evidence.observe(&event(&json!({
+            "type":"response.completed","response":{"status":"completed","output":[tool]}
+        })));
+        assert_eq!(
+            matches!(
+                evidence.result(&terminal_record(), true),
+                Status::Succeeded { .. }
+            ),
+            arguments.is_some()
+        );
+    }
+}
+
+#[test]
+fn codex_stops_observing_at_the_first_terminal_even_inside_one_chunk() {
+    let complete = json!({"type":"response.completed","response":response()});
+    let mut evidence = ReplyEvidence::new(Scope::Codex);
+    assert!(evidence.observe(&Reply::Chunk(format!(
+        "data: {complete}\n\ndata: {}",
+        "x".repeat(crate::sse::MAX_SSE_FRAME_BYTES)
+    ))));
+    assert!(!evidence.observe(&event(&json!({"type":"error"}))));
+    assert!(matches!(
+        evidence.result(&terminal_record(), true),
+        Status::Succeeded { .. }
+    ));
 }

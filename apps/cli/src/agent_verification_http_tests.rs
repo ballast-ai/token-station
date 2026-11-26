@@ -8,7 +8,10 @@ use tokio::sync::mpsc;
 use tokio_stream::StreamExt;
 
 use super::{CancelOnDrop, HttpObservation, QueuedReply, receive_observed_body, worker_response};
-use crate::agent_verification::{AgentVerification, AgentVerificationStatus as Status, Failure};
+use crate::agent_verification::{
+    AgentVerification, AgentVerificationStatus as Status, Failure, SettledRequest,
+    TerminalEvidence, terminal_record,
+};
 use crate::cancel::CancelToken;
 use crate::gateway::{JsonReply, MAX_INBOUND_BODY, Reply};
 use crate::request_context::RequestContext;
@@ -71,13 +74,13 @@ async fn response_body_drop_cannot_verify_queued_terminal_output() {
             let first = if streaming {
                 tx.try_send(QueuedReply {
                     reply: Reply::Chunk("first frame\n\n".to_owned()),
-                    terminal: false,
+                    terminal: None,
                 })
                 .ok()
                 .unwrap();
                 tx.try_send(QueuedReply {
                     reply: Reply::Chunk("terminal frame\n\n".to_owned()),
-                    terminal: true,
+                    terminal: Some(TerminalEvidence::StreamComplete),
                 })
                 .ok()
                 .unwrap();
@@ -91,13 +94,17 @@ async fn response_body_drop_cannot_verify_queued_terminal_output() {
             let result = Status::Succeeded {
                 request_id: "req_fixture".to_owned(),
                 upstream: "served".to_owned(),
-                model: "model".to_owned(),
-                used_alternate_target: false,
+                model: "served-model".to_owned(),
+                used_alternate_target: true,
             };
             let publish_after_consumption = if consume_terminal {
                 Some(publish)
             } else {
-                assert!(publish.send(result.clone()).is_ok());
+                assert!(
+                    publish
+                        .send(SettledRequest::from_record(&terminal_record()))
+                        .is_ok()
+                );
                 None
             };
             drop(tx);
@@ -105,7 +112,7 @@ async fn response_body_drop_cannot_verify_queued_terminal_output() {
             let response = worker_response(
                 Some(QueuedReply {
                     reply: first,
-                    terminal: !streaming,
+                    terminal: (!streaming).then_some(TerminalEvidence::BufferedComplete),
                 }),
                 rx,
                 Some(CancelOnDrop(token.child())),
@@ -125,7 +132,11 @@ async fn response_body_drop_cannot_verify_queued_terminal_output() {
             // Codex can drop the body here without polling for HTTP EOF.
             drop(body);
             if let Some(publish) = publish_after_consumption {
-                assert!(publish.send(result.clone()).is_ok());
+                assert!(
+                    publish
+                        .send(SettledRequest::from_record(&terminal_record()))
+                        .is_ok()
+                );
             }
             let status = tokio::time::timeout(Duration::from_secs(1), async {
                 loop {

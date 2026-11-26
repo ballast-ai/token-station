@@ -6,7 +6,6 @@
 //! chunks follow on the same channel. Async stops here; nothing below this
 //! module awaits.
 
-use std::cell::RefCell;
 use std::convert::Infallible;
 use std::error::Error;
 use std::pin::Pin;
@@ -31,7 +30,8 @@ use std::time::{Duration, Instant};
 
 use crate::admin::AdminContext;
 use crate::agent_verification::{
-    AgentVerification, AgentVerificationStatus, Failure, ReplyEvidence, VerificationTicket,
+    AgentVerification, AgentVerificationStatus, Failure, ReplyEvidence, SettledRequest,
+    TerminalEvidence, VerificationTicket,
 };
 use crate::cancel::{CancelReason, CancelToken};
 use crate::gateway::{Gateway, MAX_INBOUND_BODY, Reply};
@@ -662,21 +662,19 @@ impl HttpObservation {
         self.tracker.finish(self.ticket, delivered_at, status);
     }
 
-    fn response_delivery(
-        self,
-    ) -> (
-        ResponseAcknowledgement,
-        oneshot::Sender<AgentVerificationStatus>,
-    ) {
+    fn response_delivery(self) -> (ResponseAcknowledgement, oneshot::Sender<SettledRequest>) {
         let (acknowledge, consumed) = oneshot::channel();
-        let (publish, outcome) = oneshot::channel();
+        let (publish, outcome) = oneshot::channel::<SettledRequest>();
         tokio::spawn(async move {
-            if let Ok(delivered_at) = consumed.await {
+            if let Ok((delivered_at, terminal)) = consumed.await {
                 self.finish_at(
                     delivered_at,
-                    outcome.await.unwrap_or(AgentVerificationStatus::Failed {
-                        reason: Failure::Internal,
-                    }),
+                    outcome.await.map_or(
+                        AgentVerificationStatus::Failed {
+                            reason: Failure::Internal,
+                        },
+                        |settled| settled.result(terminal),
+                    ),
                 );
             }
         });
@@ -706,20 +704,20 @@ impl Drop for HttpObservation {
 
 struct QueuedReply {
     reply: Reply,
-    terminal: bool,
+    terminal: Option<TerminalEvidence>,
 }
 
 struct ResponseAcknowledgement {
-    sender: oneshot::Sender<Instant>,
+    sender: oneshot::Sender<(Instant, Option<TerminalEvidence>)>,
     terminal_delivered: Arc<AtomicBool>,
 }
 
 impl ResponseAcknowledgement {
-    fn consumed(self, terminal: bool) {
-        if terminal {
+    fn consumed(self, terminal: Option<TerminalEvidence>, streaming: bool) {
+        if streaming && terminal.is_some() {
             self.terminal_delivered.store(true, Ordering::Release);
         }
-        let _ = self.sender.send(Instant::now());
+        let _ = self.sender.send((Instant::now(), terminal));
     }
 }
 
@@ -736,11 +734,11 @@ impl Stream for VerifiedResponseBody {
     fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
         let next = ready!(self.rx.poll_recv(cx));
         // Polling delivers a terminal event even when the client does not read HTTP EOF.
-        if next.as_ref().is_none_or(|reply| reply.terminal)
+        if next.as_ref().is_none_or(|reply| reply.terminal.is_some())
             && !self.cancel_on_drop.0.is_cancelled()
             && let Some(acknowledge) = self.acknowledge.take()
         {
-            acknowledge.consumed(next.is_some());
+            acknowledge.consumed(next.as_ref().and_then(|reply| reply.terminal), true);
         }
         Poll::Ready(next.map(|queued| Ok(response_chunk(queued.reply))))
     }
@@ -859,13 +857,13 @@ async fn chat(State(state): State<AppState>, request: Request<Body>) -> Response
         })
         .collect();
 
-    let (delivery, worker_observation) = if let Some(observation) = observation {
+    let (delivery, evidence, publish) = if let Some(observation) = observation {
         let evidence = ReplyEvidence::for_ticket(observation.ticket);
         let (delivery, sender) = observation.response_delivery();
         ctx.track_terminal_delivery(Arc::clone(&delivery.terminal_delivered));
-        (Some(delivery), Some((evidence, sender)))
+        (Some(delivery), Some(evidence), Some(sender))
     } else {
-        (None, None)
+        (None, None, None)
     };
 
     let (tx, mut rx) = mpsc::channel::<QueuedReply>(STREAM_BACKLOG);
@@ -877,7 +875,7 @@ async fn chat(State(state): State<AppState>, request: Request<Body>) -> Response
     let worker = tokio::task::spawn_blocking(move || {
         let _worker_permit = worker_permit;
         let _in_flight = in_flight;
-        let observation = RefCell::new(worker_observation);
+        let mut evidence = evidence;
         gateway.chat_scoped_inner(
             &ctx,
             agent_id.as_deref(),
@@ -888,16 +886,14 @@ async fn chat(State(state): State<AppState>, request: Request<Body>) -> Response
             &body,
             true,
             &mut |reply| {
-                let terminal = observation
-                    .borrow_mut()
+                let terminal = evidence
                     .as_mut()
-                    .is_some_and(|(evidence, _)| evidence.observe(&reply));
+                    .and_then(|evidence| evidence.observe(&reply));
                 runtime.block_on(send_reply(&ctx, &tx, QueuedReply { reply, terminal }))
             },
             |record| {
-                if let Some((evidence, sender)) = observation.borrow_mut().take() {
-                    // The HTTP acknowledgement independently proves body delivery.
-                    let _ = sender.send(evidence.result(record, true));
+                if let Some(publish) = publish {
+                    let _ = publish.send(SettledRequest::from_record(record));
                 }
             },
         );
@@ -932,7 +928,7 @@ fn worker_response(
     delivery: Option<ResponseAcknowledgement>,
 ) -> Response {
     match first {
-        Some(QueuedReply { reply: Reply::BeginJson(reply), .. }) => {
+        Some(QueuedReply { reply: Reply::BeginJson(reply), terminal }) => {
             let mut response = Response::builder()
                 .status(StatusCode::from_u16(reply.status).unwrap_or(StatusCode::BAD_GATEWAY))
                 .header(header::CONTENT_TYPE, "application/json");
@@ -943,7 +939,7 @@ fn worker_response(
                 let mut delivery = Some(delivery);
                 Body::new(body.map_frame(move |frame| {
                     if frame.is_data() && let Some(delivery) = delivery.take() {
-                        delivery.consumed(false);
+                        delivery.consumed(terminal, false);
                     }
                     frame
                 }))
@@ -1021,7 +1017,7 @@ mod tests {
                         status: 503,
                         body: "{}".to_owned(),
                     }),
-                    terminal: false,
+                    terminal: None,
                 }
             )
             .await
@@ -1076,7 +1072,7 @@ mod tests {
             assert!(
                 tx.send(super::QueuedReply {
                     reply: crate::gateway::Reply::BeginStream,
-                    terminal: false
+                    terminal: None
                 })
                 .await
                 .is_ok()
@@ -1092,7 +1088,7 @@ mod tests {
                         &tx,
                         super::QueuedReply {
                             reply: crate::gateway::Reply::BeginStream,
-                            terminal: false
+                            terminal: None
                         }
                     )
                 )

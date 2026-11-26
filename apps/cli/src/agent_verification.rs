@@ -241,6 +241,14 @@ enum ClaudeBlock {
     Closed,
 }
 
+#[derive(Clone, Copy)]
+pub(crate) enum TerminalEvidence {
+    StreamComplete,
+    BufferedComplete,
+    Failed(Failure),
+    GatewayFailure,
+}
+
 pub(crate) struct ReplyEvidence {
     scope: Scope,
     frames: Option<SseFrameDecoder>,
@@ -266,97 +274,123 @@ impl ReplyEvidence {
         Self::new(ticket.scope)
     }
 
-    /// Returns true when this queued reply carries the protocol terminal data.
-    pub(crate) fn observe(&mut self, reply: &Reply) -> bool {
-        match reply {
+    // Freeze the first terminal's evidence on the reply that carries it.
+    pub(crate) fn observe(&mut self, reply: &Reply) -> Option<TerminalEvidence> {
+        let terminal = match reply {
             Reply::BeginJson(reply) => {
+                self.frames.as_ref()?;
                 if (200..300).contains(&reply.status) {
                     if let Ok(document) = serde_json::from_str::<Value>(&reply.body) {
                         self.document(&document);
                     } else {
                         self.state = ReplyState::Invalid;
                     }
+                    self.terminal_evidence(TerminalEvidence::BufferedComplete)
+                } else {
+                    TerminalEvidence::GatewayFailure
                 }
-                true
             }
             Reply::Chunk(chunk) => {
-                let Some(decoder) = &mut self.frames else {
-                    return false;
-                };
-                let Ok(frames) = decoder.push(chunk.as_bytes()) else {
-                    // Release the unfinished frame and stop decoding this stream.
-                    self.frames = None;
-                    self.state = ReplyState::Invalid;
-                    return false;
-                };
-                let mut terminal = false;
-                for frame in frames {
-                    terminal |= self.event(&frame);
+                // Decode incrementally so an invalid trailing frame cannot erase this terminal.
+                let mut terminal = None;
+                for line in chunk.split_inclusive('\n') {
+                    let Ok(frames) = self.frames.as_mut()?.push(line.as_bytes()) else {
+                        self.frames = None;
+                        self.claude_blocks.clear();
+                        return None;
+                    };
+                    if let Some(found) = frames.iter().find_map(|frame| self.event(frame)) {
+                        terminal = Some(found);
+                        break;
+                    }
                 }
-                terminal
+                terminal?
             }
-            Reply::BeginStream => false,
-        }
+            Reply::BeginStream => return None,
+        };
+        self.frames = None;
+        self.claude_blocks.clear();
+        Some(terminal)
     }
 
     fn document(&mut self, document: &Value) {
-        if has_error(document) {
+        let (items, evidence) = match self.scope {
+            Scope::ClaudeCode => (&document["content"], claude_output as fn(&Value) -> _),
+            Scope::Codex => (&document["output"], codex_output as fn(&Value) -> _),
+        };
+        if has_error(document)
+            || !items.as_array().is_some_and(|items| {
+                items.iter().all(|item| match evidence(item) {
+                    Some(usable) => {
+                        self.output |= usable;
+                        true
+                    }
+                    None => false,
+                })
+            })
+        {
             self.state = ReplyState::Invalid;
             return;
         }
-        match self.scope {
-            Scope::ClaudeCode => {
-                self.output |= has_item(&document["content"], claude_output);
-                if document["type"] == "message" && claude_stop(&document["stop_reason"]) {
-                    self.state = ReplyState::Complete;
-                }
+        self.state = match self.scope {
+            Scope::ClaudeCode
+                if document["type"] == "message" && claude_stop(&document["stop_reason"]) =>
+            {
+                ReplyState::Complete
             }
-            Scope::Codex => {
-                self.output = has_item(&document["output"], codex_output);
-                self.state = match document["status"].as_str() {
-                    Some("completed") => ReplyState::Complete,
-                    Some("failed") => ReplyState::Invalid,
-                    _ => ReplyState::Incomplete,
-                };
-            }
+            Scope::Codex if document["status"] == "completed" => ReplyState::Complete,
+            Scope::Codex if document["status"] == "failed" => ReplyState::Invalid,
+            _ => ReplyState::Incomplete,
+        };
+    }
+
+    fn terminal_evidence(&self, complete: TerminalEvidence) -> TerminalEvidence {
+        match self.state {
+            ReplyState::Complete if self.output => complete,
+            ReplyState::Invalid => TerminalEvidence::Failed(Failure::ProviderProtocol),
+            _ => TerminalEvidence::Failed(Failure::Incomplete),
         }
     }
 
-    fn event(&mut self, frame: &str) -> bool {
-        let Some(payload) = frame.lines().find_map(|line| line.strip_prefix("data:")) else {
-            return false;
-        };
+    fn event(&mut self, frame: &str) -> Option<TerminalEvidence> {
+        let payload = frame.lines().find_map(|line| line.strip_prefix("data:"))?;
         if payload.trim() == "[DONE]" {
-            return false;
+            return None;
         }
         let Ok(event) = serde_json::from_str::<Value>(payload) else {
             self.state = ReplyState::Invalid;
-            return false;
+            return None;
         };
         let kind = event["type"].as_str();
-        let terminal = matches!(
-            (self.scope, kind),
-            (_, Some("error"))
-                | (Scope::ClaudeCode, Some("message_stop"))
-                | (
-                    Scope::Codex,
-                    Some("response.completed" | "response.failed" | "response.incomplete")
-                )
-        );
-        match kind {
-            Some("error" | "response.failed") => self.state = ReplyState::Invalid,
-            _ if has_error(&event) => self.state = ReplyState::Invalid,
-            _ if matches!(self.state, ReplyState::Incomplete | ReplyState::Invalid) => {}
-            _ => match self.scope {
-                Scope::ClaudeCode => self.claude_event(&event),
-                Scope::Codex => match event["type"].as_str() {
-                    Some("response.completed") => self.document(&event["response"]),
-                    Some("response.incomplete") => self.state = ReplyState::Incomplete,
-                    _ => {}
-                },
-            },
+        if kind == Some("error") {
+            return Some(TerminalEvidence::Failed(Failure::ProviderProtocol));
         }
-        terminal
+        if has_error(&event) {
+            self.state = ReplyState::Invalid;
+        }
+        let valid = !matches!(self.state, ReplyState::Incomplete | ReplyState::Invalid);
+        match (self.scope, kind) {
+            (Scope::Codex, Some("response.failed")) => {
+                Some(TerminalEvidence::Failed(Failure::ProviderUnavailable))
+            }
+            (Scope::Codex, Some("response.incomplete")) => {
+                Some(TerminalEvidence::Failed(Failure::Incomplete))
+            }
+            (Scope::Codex, Some("response.completed")) => {
+                if valid {
+                    self.document(&event["response"]);
+                }
+                Some(self.terminal_evidence(TerminalEvidence::StreamComplete))
+            }
+            (Scope::ClaudeCode, _) => {
+                if valid {
+                    self.claude_event(&event);
+                }
+                (kind == Some("message_stop"))
+                    .then(|| self.terminal_evidence(TerminalEvidence::StreamComplete))
+            }
+            _ => None,
+        }
     }
 
     fn claude_event(&mut self, event: &Value) {
@@ -464,67 +498,99 @@ impl ReplyEvidence {
         }
         true
     }
+}
 
-    pub(crate) fn result(self, record: &RequestRecord, delivered: bool) -> AgentVerificationStatus {
+pub(crate) struct SettledRequest {
+    target: Option<AgentVerificationStatus>,
+    completed: bool,
+    failure: Failure,
+}
+
+impl SettledRequest {
+    pub(crate) fn from_record(record: &RequestRecord) -> Self {
         let attempt = record.attempt_records.last();
         let terminal = attempt.and_then(|attempt| attempt.stream_outcome);
-        let failed = |reason| AgentVerificationStatus::Failed { reason };
-        if !delivered || record.status == 499 || terminal == Some(StreamOutcome::ClientCancelled) {
-            return failed(Failure::Cancelled);
+        let target = attempt
+            .zip(record.routing.as_ref())
+            .and_then(|(attempt, route)| {
+                (attempt
+                    .http_status
+                    .is_some_and(|status| (200..300).contains(&status))
+                    && attempt.upstream == route.upstream
+                    && attempt.model == route.model)
+                    .then(|| AgentVerificationStatus::Succeeded {
+                        request_id: record.request_id.clone(),
+                        upstream: attempt.upstream.clone(),
+                        model: attempt.model.clone(),
+                        used_alternate_target: record.decision.as_ref().is_some_and(|initial| {
+                            initial.upstream != attempt.upstream || initial.model != attempt.model
+                        }),
+                    })
+            });
+        Self {
+            target,
+            completed: (200..300).contains(&record.status)
+                && terminal == Some(StreamOutcome::Complete),
+            failure: record_failure(record),
         }
-        if let Some(code) = record
-            .error_code
-            .or_else(|| attempt.and_then(|attempt| attempt.error_code))
-        {
-            let reason = if code == ErrorCode::InvalidRequest
-                && record.status == 503
-                && record.routing.is_none()
-            {
-                Failure::Route
-            } else {
-                match code {
-                    ErrorCode::Auth => Failure::ProviderAuthentication,
-                    ErrorCode::PaymentRequired => Failure::Payment,
-                    ErrorCode::RateLimit | ErrorCode::Capacity => Failure::Busy,
-                    ErrorCode::ProviderProtocolError => Failure::ProviderProtocol,
-                    ErrorCode::UpstreamUnavailable => Failure::ProviderUnavailable,
-                    ErrorCode::TransportTruncated => Failure::Incomplete,
-                    ErrorCode::Timeout => Failure::Timeout,
-                    ErrorCode::InvalidRequest
-                    | ErrorCode::Capability
-                    | ErrorCode::ContentPolicy
-                    | ErrorCode::ContextLength => Failure::RequestRejected,
-                    ErrorCode::Internal => Failure::Internal,
-                }
-            };
-            return failed(reason);
-        }
-        if self.state == ReplyState::Invalid {
-            return failed(Failure::ProviderProtocol);
-        }
-        if self.state == ReplyState::Complete
-            && self.output
-            && self.frames.is_some_and(|frames| frames.finish().is_ok())
-            && (200..300).contains(&record.status)
-            && let (Some(attempt), Some(route)) = (attempt, record.routing.as_ref())
-            && terminal == Some(StreamOutcome::Complete)
-            && attempt
-                .http_status
-                .is_some_and(|status| (200..300).contains(&status))
-            && attempt.upstream == route.upstream
-            && attempt.model == route.model
-        {
-            return AgentVerificationStatus::Succeeded {
-                request_id: record.request_id.clone(),
-                upstream: attempt.upstream.clone(),
-                model: attempt.model.clone(),
-                used_alternate_target: record.decision.as_ref().is_some_and(|initial| {
-                    initial.upstream != attempt.upstream || initial.model != attempt.model
-                }),
-            };
-        }
-        failed(Failure::Incomplete)
     }
+
+    pub(crate) fn result(self, terminal: Option<TerminalEvidence>) -> AgentVerificationStatus {
+        let reason = match terminal {
+            // A native relay can record an error after the terminal the client received.
+            Some(TerminalEvidence::StreamComplete) => {
+                return self.target.unwrap_or(AgentVerificationStatus::Failed {
+                    reason: Failure::Incomplete,
+                });
+            }
+            Some(TerminalEvidence::BufferedComplete) if self.completed => {
+                return self.target.unwrap_or(AgentVerificationStatus::Failed {
+                    reason: Failure::Incomplete,
+                });
+            }
+            Some(TerminalEvidence::Failed(reason)) => reason,
+            _ => self.failure,
+        };
+        AgentVerificationStatus::Failed { reason }
+    }
+}
+
+fn record_failure(record: &RequestRecord) -> Failure {
+    let attempt = record.attempt_records.last();
+    if record.status == 499
+        || attempt.and_then(|attempt| attempt.stream_outcome)
+            == Some(StreamOutcome::ClientCancelled)
+    {
+        return Failure::Cancelled;
+    }
+    if let Some(code) = record
+        .error_code
+        .or_else(|| attempt.and_then(|attempt| attempt.error_code))
+    {
+        let reason = if code == ErrorCode::InvalidRequest
+            && record.status == 503
+            && record.routing.is_none()
+        {
+            Failure::Route
+        } else {
+            match code {
+                ErrorCode::Auth => Failure::ProviderAuthentication,
+                ErrorCode::PaymentRequired => Failure::Payment,
+                ErrorCode::RateLimit | ErrorCode::Capacity => Failure::Busy,
+                ErrorCode::ProviderProtocolError => Failure::ProviderProtocol,
+                ErrorCode::UpstreamUnavailable => Failure::ProviderUnavailable,
+                ErrorCode::TransportTruncated => Failure::Incomplete,
+                ErrorCode::Timeout => Failure::Timeout,
+                ErrorCode::InvalidRequest
+                | ErrorCode::Capability
+                | ErrorCode::ContentPolicy
+                | ErrorCode::ContextLength => Failure::RequestRejected,
+                ErrorCode::Internal => Failure::Internal,
+            }
+        };
+        return reason;
+    }
+    Failure::Incomplete
 }
 
 fn has_error(document: &Value) -> bool {
@@ -548,30 +614,44 @@ fn claude_stop(reason: &Value) -> bool {
     )
 }
 
-fn claude_output(block: &Value) -> bool {
+// None marks an invalid client-tool item. Other output does not count as usable.
+fn claude_output(block: &Value) -> Option<bool> {
     match block["type"].as_str() {
-        Some("text") => nonempty(&block["text"]),
+        Some("text") => Some(nonempty(&block["text"])),
         Some("tool_use") => {
-            nonempty(&block["id"]) && nonempty(&block["name"]) && block["input"].is_object()
+            (nonempty(&block["id"]) && nonempty(&block["name"]) && block["input"].is_object())
+                .then_some(true)
         }
-        _ => false,
+        _ => Some(false),
     }
 }
 
-fn codex_output(item: &Value) -> bool {
-    match item["type"].as_str() {
-        Some("message") => has_item(&item["content"], |content| {
-            content["type"] == "output_text" && nonempty(&content["text"])
-        }),
-        Some("function_call" | "custom_tool_call") => {
-            nonempty(&item["call_id"]) && nonempty(&item["name"])
+fn codex_output(item: &Value) -> Option<bool> {
+    let valid_tool = match item["type"].as_str() {
+        Some("message") => {
+            return Some(has_item(&item["content"], |content| {
+                content["type"] == "output_text" && nonempty(&content["text"])
+            }));
         }
-        // These tool names are implicit in the Responses adapter.
+        Some("function_call") => {
+            nonempty(&item["call_id"])
+                && nonempty(&item["name"])
+                && item["arguments"].as_str().is_some_and(|arguments| {
+                    serde_json::from_str::<Value>(arguments).is_ok_and(|input| input.is_object())
+                })
+        }
+        Some("custom_tool_call") => {
+            nonempty(&item["call_id"]) && nonempty(&item["name"]) && item["input"].is_string()
+        }
         Some("local_shell_call") => nonempty(&item["call_id"]) && item["action"].is_object(),
         Some("tool_search_call") => nonempty(item.get("call_id").unwrap_or(&item["id"])),
-        _ => false,
-    }
+        _ => return Some(false),
+    };
+    valid_tool.then_some(true)
 }
+
+#[cfg(test)]
+pub(crate) use tests::terminal_record;
 
 #[cfg(test)]
 #[path = "agent_verification_tests.rs"]

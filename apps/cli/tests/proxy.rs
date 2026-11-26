@@ -10601,6 +10601,63 @@ fn native_streams_settle_when_the_client_closes_after_the_terminal() {
 }
 
 #[test]
+fn native_codex_verifies_the_first_delivered_terminal_only() {
+    use token_station_cli::agent_verification::{AgentVerificationStatus as Status, Failure};
+
+    let completed = |output| {
+        json!({
+            "type": "response.completed", "response": {"status": "completed", "output": output}
+        })
+    };
+    let valid = completed(json!([
+        {"type":"message","content":[{"type":"output_text","text":"ok"}]}
+    ]));
+    let empty = completed(json!([]));
+    let failed = json!({"type":"response.failed","response":{"status":"failed"}});
+    let key = key_file("first-delivered-terminal", "sk-test-only");
+    for (first, later, expected) in [
+        (&empty, &valid, Some(Failure::Incomplete)),
+        (&valid, &failed, None),
+    ] {
+        let wire = format!("data: {first}\n\ndata: {later}\n\n");
+        let mock = MockUpstream::start(vec![sse_response(&wire)]);
+        let config = native_responses_config(&mock, &key, false);
+        let (proxy, state, id) = spawn_verifying_proxy(&config, "codex", None);
+        let turn = json!({
+            "model":"auto", "input":"Reply with ok.",
+            "tools":[{"type":"web_search"}], "stream":true
+        });
+        let (status, body) = post_scoped(
+            &proxy,
+            "/agents/codex/v1/responses",
+            &turn,
+            &proxy.virtual_key,
+            false,
+        );
+        assert_eq!(status, 200);
+        assert_eq!(sse_events(&body), vec![first.clone(), later.clone()]);
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let tracker = state.agent_verification().unwrap();
+        loop {
+            let status = tracker.status("codex", id, Instant::now());
+            if status != Status::Waiting {
+                match expected {
+                    Some(reason) => assert_eq!(status, Status::Failed { reason }),
+                    None => assert!(matches!(status, Status::Succeeded { .. }), "{status:?}"),
+                }
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "the observed attempt did not settle"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+    std::fs::remove_file(key).ok();
+}
+
+#[test]
 fn observed_json_finishes_and_verifies_before_metrics_persistence_returns() {
     use std::sync::mpsc;
     use token_station_metrics::{Recorder, RequestRecord};
