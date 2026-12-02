@@ -1,4 +1,5 @@
-import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
 import { expect, it, vi } from "vitest";
 import { getPlanQuotas, getUsageDashboard, getLocalUsageSources, getAgentBudgets, listAgentRegistry, setLocalUsageSource, type PlanQuotaAccount } from "../api";
 import UsageWorkspace from "./UsageWorkspace";
@@ -122,6 +123,54 @@ it("reports an incomplete Codex scan and shows the selected day's exact token co
   expect(await screen.findByText("Codex 本地日志未读完，当前用量和费用可能偏低。")).toBeVisible();
   fireEvent.focus(screen.getByRole("button", { name: /27,905,145 Token/ }));
   expect(screen.getByText("Codex 27,905,145 Token")).toBeVisible();
+});
+
+it("shows a model's recorded Token share and highlights its trend on hover and keyboard focus", async () => {
+  const hour = new Date();
+  hour.setMinutes(0, 0, 0);
+  const first = { ...aggregate, input_tokens: 70, output_tokens: 5 };
+  const second = { ...aggregate, input_tokens: 20, output_tokens: 5 };
+  const total = { ...aggregate, requests: 2, input_tokens: 90, output_tokens: 10 };
+  vi.mocked(getUsageDashboard).mockResolvedValue({
+    usage: { by: "model", total, groups: [["first-model", first], ["second-model", second]], empty: false },
+    trend: { by: "hour", total, groups: [[String(hour.getTime()), total]], empty: false },
+    trend_models: [[hour.getTime(), "first-model", 75], [hour.getTime(), "second-model", 25]],
+    upstreams: [], models: ["first-model", "second-model"],
+  });
+  vi.mocked(getLocalUsageSources).mockResolvedValue([]);
+  vi.mocked(getPlanQuotas).mockResolvedValue({ accounts: [], grok_plan_linked: false });
+  vi.mocked(getAgentBudgets).mockResolvedValue([]);
+  vi.mocked(listAgentRegistry).mockResolvedValue([]);
+  render(<UsageWorkspace onOpenManagement={vi.fn()} />);
+
+  const firstRow = (await screen.findByText("first-model")).closest("tr")!;
+  const secondRow = screen.getByText("second-model").closest("tr")!;
+  const chart = screen.getByRole("group", { name: "按模型查看 Token 趋势" });
+  const firstSegment = chart.querySelector('[data-series="first-model"]');
+  const secondSegment = chart.querySelector('[data-series="second-model"]');
+  const firstShare = within(firstRow).getByText("75%");
+  const secondShare = within(secondRow).getByText("25%");
+  expect(firstShare).toHaveAttribute("aria-hidden", "true");
+  const dashboardCalls = vi.mocked(getUsageDashboard).mock.calls.length;
+
+  fireEvent.mouseEnter(firstRow);
+  expect(firstShare).not.toHaveAttribute("aria-hidden", "true");
+  expect(firstSegment).toHaveAttribute("data-highlighted", "true");
+  expect(secondSegment).toHaveAttribute("data-highlighted", "false");
+  fireEvent.mouseLeave(firstRow);
+  expect(firstShare).toHaveAttribute("aria-hidden", "true");
+  expect(firstSegment).not.toHaveAttribute("data-highlighted");
+
+  act(() => firstRow.focus());
+  await userEvent.tab();
+  expect(secondRow).toHaveAttribute("tabindex", "0");
+  expect(secondRow).toHaveFocus();
+  expect(secondShare).not.toHaveAttribute("aria-hidden", "true");
+  expect(secondSegment).toHaveAttribute("data-highlighted", "true");
+  await userEvent.tab();
+  expect(secondShare).toHaveAttribute("aria-hidden", "true");
+  expect(secondSegment).not.toHaveAttribute("data-highlighted");
+  expect(getUsageDashboard).toHaveBeenCalledTimes(dashboardCalls);
 });
 
 it("requests a calendar week and keeps local usage off until the selected client is enabled", async () => {

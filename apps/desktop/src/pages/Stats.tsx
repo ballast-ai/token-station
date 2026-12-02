@@ -1,6 +1,6 @@
 import { upstreamDisplayName } from "../providerPresentation";
 import type { ProviderView } from "../api";
-import { useCallback, useEffect, useMemo, useRef, useState, type KeyboardEvent } from "react";
+import { useCallback, useEffect, useId, useMemo, useRef, useState, type KeyboardEvent } from "react";
 import {
   AgentUiMetadataView,
   AggView,
@@ -18,7 +18,7 @@ import {
 import PageBackButton from "../components/PageBackButton";
 import CompactCombobox from "../components/CompactCombobox";
 import UsageTrendChart, { type UsageTrendRange } from "../components/UsageTrendChart";
-import UsageAgentTrend from "../components/UsageAgentTrend";
+import UsageStackedTrend from "../components/UsageStackedTrend";
 import { useLocalizedCopy, type LocalizedCopy } from "../components/LanguageProvider";
 import { humanizeAppError } from "../errors";
 import { useErrorToast } from "../components/ErrorToast";
@@ -280,6 +280,11 @@ export default function Stats({ onBack, embedded = false, onOpenManagement, prov
   const [models, setModels] = useState<string[]>([]);
   const [modelAgents, setModelAgents] = useState<Record<string, string[]>>({});
   const [agentTrend, setAgentTrend] = useState<[number, string, number][]>([]);
+  const [modelTrend, setModelTrend] = useState<[number, string, number][]>([]);
+  const [hoveredModel, setHoveredModel] = useState<string | null>(null);
+  const [focusedModel, setFocusedModel] = useState<string | null>(null);
+  const [loadedDashboardKey, setLoadedDashboardKey] = useState("");
+  const modelShareId = useId();
   const [codexHistoryPartial, setCodexHistoryPartial] = useState(false);
   const [err, setErr] = useState("");
   const [loading, setLoading] = useState(true);
@@ -339,15 +344,8 @@ export default function Stats({ onBack, embedded = false, onOpenManagement, prov
     return () => { cancelled = true; };
   }, [embedded, showError]);
 
+  const requestKey = JSON.stringify([since, activeGroup, agentFilter, upstreamFilter, modelFilter, source]);
   const loadDashboard = useCallback(async (background = false) => {
-    const requestKey = JSON.stringify([
-      since,
-      activeGroup,
-      agentFilter,
-      upstreamFilter,
-      modelFilter,
-      source,
-    ]);
     if (dashboardInFlight.current) {
       dashboardQueued.current = true;
       if (requestKey !== activeDashboardKey.current) requestGeneration.current += 1;
@@ -373,6 +371,8 @@ export default function Stats({ onBack, embedded = false, onOpenManagement, prov
         setModels(next.models);
         setModelAgents(next.model_agents ?? {});
         setAgentTrend(next.trend_agents ?? []);
+        setModelTrend(next.trend_models ?? []);
+        setLoadedDashboardKey(requestKey);
         setCodexHistoryPartial(next.codex_history_partial === true);
         if (upstreamFilter && !next.upstreams.includes(upstreamFilter)) {
           setUpstreamFilter("");
@@ -427,10 +427,12 @@ export default function Stats({ onBack, embedded = false, onOpenManagement, prov
         });
       }
     }
-  }, [activeGroup, agentFilter, data, embedded, modelFilter, showError, since, source, upstreamFilter]);
+  }, [activeGroup, agentFilter, data, embedded, modelFilter, requestKey, showError, since, source, upstreamFilter]);
   latestDashboardLoader.current = loadDashboard;
 
   useEffect(() => {
+    setHoveredModel(null);
+    setFocusedModel(null);
     void loadDashboard();
     // `data` only decides whether to show initial or background loading and
     // must not turn a successful response into a fetch loop.
@@ -464,12 +466,20 @@ export default function Stats({ onBack, embedded = false, onOpenManagement, prov
       agentOptions.push({ value: agent.id, label: agent.label });
     }
   }
-  const detailGroups = embedded && activeGroup === "model"
+  const compactModelRanking = embedded && activeGroup === "model";
+  const detailGroups = useMemo(() => compactModelRanking
     ? [...(data?.groups ?? [])].sort(([, left], [, right]) =>
       right.input_tokens + right.output_tokens - left.input_tokens - left.output_tokens)
-    : data?.groups ?? [];
-  const compactModelRanking = embedded && activeGroup === "model";
-  const byAgentTrend = embedded && since !== "all" && agentTrend.length > 0;
+    : data?.groups ?? [], [compactModelRanking, data]);
+  const modelTones = useMemo(() => new Map(detailGroups.map(([name], index) => [name, index % 6])), [detailGroups]);
+  const hasModelRanking = compactModelRanking && data?.by === "model";
+  const modelRankingReady = hasModelRanking && loadedDashboardKey === requestKey;
+  const highlightedModel = modelRankingReady ? hoveredModel ?? focusedModel : null;
+  const byModelTrend = hasModelRanking && modelTrend.length > 0;
+  const byAgentTrend = !byModelTrend && embedded && since !== "all" && agentTrend.length > 0;
+  const stackedTrend = byModelTrend || byAgentTrend;
+  const shareLabel = copy("Recorded Token share", "已记录 Token 占比", "已記錄 Token 占比", "記録されたトークンの割合");
+  const shareFormat = useMemo(() => new Intl.NumberFormat(language, { style: "percent", maximumFractionDigits: 1 }), [language]);
 
   async function updateSource(agentId: NativeUsageAgent, enabled: boolean) {
     setSavingSource(true);
@@ -493,15 +503,23 @@ export default function Stats({ onBack, embedded = false, onOpenManagement, prov
       <header>
         <div>
           <div>
-            <h2>{byAgentTrend ? copy("Token trend", "Token 趋势", "Token 趨勢", "トークンの推移") : copy("Usage trend", "使用趋势", "使用趨勢", "使用トレンド")}</h2>
+            <h2>{stackedTrend ? copy("Token trend", "Token 趋势", "Token 趨勢", "トークンの推移") : copy("Usage trend", "使用趋势", "使用趨勢", "使用トレンド")}</h2>
             <p>{sinceOptions.find((range) => range.value === since)?.label} · {since === "24h" || since === "today"
               ? copy("Hourly", "按小时", "按小時", "時間単位")
-              : copy("Daily", "按天", "按天", "日単位")}</p>
+              : copy("Daily", "按天", "按天", "日単位")}
+              {byModelTrend && copy(" · By model", " · 按模型", " · 按模型", " · モデル別")}</p>
           </div>
         </div>
-        {!byAgentTrend && <span className="usage-dual-axis-note">{copy("Left: tokens · Right: cost", "左轴 Token · 右轴成本", "左軸 Token · 右軸成本", "左軸 Token · 右軸コスト")}</span>}
+        {!stackedTrend && <span className="usage-dual-axis-note">{copy("Left: tokens · Right: cost", "左轴 Token · 右轴成本", "左軸 Token · 右軸成本", "左軸 Token · 右軸コスト")}</span>}
       </header>
-      {byAgentTrend ? <UsageAgentTrend groups={trend?.groups ?? []} points={agentTrend} range={since as UsageTrendRange} displayName={displayName} /> : <>
+      {stackedTrend ? <UsageStackedTrend
+        key={byModelTrend ? "model" : "agent"}
+        groups={trend?.groups ?? []}
+        points={byModelTrend ? modelTrend : agentTrend}
+        range={since as UsageTrendRange}
+        displayName={byModelTrend ? (name) => groupDisplayName(name, "model", copy) : displayName}
+        modelView={byModelTrend ? { tones: modelTones, highlight: highlightedModel } : undefined}
+      /> : <>
         <div className="usage-chart-legend">
         <span><i className="tone-input" />{inputLabel(aggregate, copy)}</span>
         <span><i className="tone-output" />{copy("Output", "输出", "輸出", "出力")}</span>
@@ -802,7 +820,7 @@ export default function Stats({ onBack, embedded = false, onOpenManagement, prov
               </div>
             </header>
             <div className="usage-table-wrap">
-              <table className="usage-table">
+              <table className={`usage-table${compactModelRanking ? " usage-model-ranking" : ""}`}>
                 <thead><tr>
                   <th>{groupLabel}</th>
                   {compactModelRanking ? <th>Agent</th> : <>
@@ -814,25 +832,43 @@ export default function Stats({ onBack, embedded = false, onOpenManagement, prov
                   <th>{copy("Cost", "费用", "費用", "費用")}</th>
                 </tr></thead>
                 <tbody>
-                  {detailGroups.map(([name, item]) => (
-                    <tr key={name}>
-                      <td><span className="usage-row-mark" />{activeGroup === "agent"
-                        ? displayName(groupDisplayName(name, activeGroup, copy))
-                        : activeGroup === "upstream" && name !== "(local-session)" ? upstreamDisplayName(name, providers) : groupDisplayName(name, activeGroup, copy)}</td>
-                      {compactModelRanking ? <td className="usage-model-agents">{modelAgents[name]?.map(displayName).join(", ") || "—"}</td> : <>
-                        <td>{item.requests.toLocaleString()}</td>
-                        <td>{successRate(item)}</td>
-                      </>}
-                      <td title={usageText(item, "total", language, copy, true)}>{usageText(item, "total", language, copy)}</td>
-                      {!compactModelRanking && <td>{item.requests > (item.local_session_requests ?? 0) ? latency(item.p95_latency_ms) : "—"}</td>}
-                      <td title={usageCoverageLabel(item, copy)}>
-                        {item.cost_micros == null && !compactModelRanking ? copy("Unknown", "未知", "未知", "不明") : usageCost(item)}
-                        {item.cost_micros != null && !costCoverage(item).complete && (
-                          <small>{copy(" (partial)", "（部分）", "（部分）", "（一部）")}</small>
-                        )}
-                      </td>
-                    </tr>
-                  ))}
+                  {detailGroups.map(([name, item], index) => {
+                    const modelTokens = modelRankingReady ? tokenMetric(item, "total").value : null;
+                    const share = modelTokens != null && totalTokens != null && totalTokens > 0
+                      ? shareFormat.format(modelTokens / totalTokens) : null;
+                    const shareId = share == null ? undefined : `${modelShareId}-${index}`;
+                    return (
+                      <tr key={name}
+                        data-highlighted={highlightedModel === name ? "true" : undefined}
+                        tabIndex={modelRankingReady ? 0 : undefined}
+                        aria-describedby={shareId}
+                        onMouseEnter={modelRankingReady ? () => setHoveredModel(name) : undefined}
+                        onMouseLeave={modelRankingReady ? () => setHoveredModel(null) : undefined}
+                        onFocus={modelRankingReady ? () => setFocusedModel(name) : undefined}
+                        onBlur={modelRankingReady ? () => setFocusedModel(null) : undefined}>
+                        <td><span className="usage-row-mark" data-tone={byModelTrend ? modelTones.get(name) : undefined} />{activeGroup === "agent"
+                          ? displayName(groupDisplayName(name, activeGroup, copy))
+                          : activeGroup === "upstream" && name !== "(local-session)" ? upstreamDisplayName(name, providers) : groupDisplayName(name, activeGroup, copy)}</td>
+                        {compactModelRanking ? <td className="usage-model-agents">{modelAgents[name]?.map(displayName).join(", ") || "—"}</td> : <>
+                          <td>{item.requests.toLocaleString()}</td>
+                          <td>{successRate(item)}</td>
+                        </>}
+                        <td title={usageText(item, "total", language, copy, true)}>
+                          {usageText(item, "total", language, copy)}
+                          {share != null && <span id={shareId} className="usage-model-share" aria-hidden={highlightedModel !== name} title={shareLabel}>
+                            <span className="sr-only">{shareLabel} </span>{share}
+                          </span>}
+                        </td>
+                        {!compactModelRanking && <td>{item.requests > (item.local_session_requests ?? 0) ? latency(item.p95_latency_ms) : "—"}</td>}
+                        <td title={usageCoverageLabel(item, copy)}>
+                          {item.cost_micros == null && !compactModelRanking ? copy("Unknown", "未知", "未知", "不明") : usageCost(item)}
+                          {item.cost_micros != null && !costCoverage(item).complete && (
+                            <small>{copy(" (partial)", "（部分）", "（部分）", "（一部）")}</small>
+                          )}
+                        </td>
+                      </tr>
+                    );
+                  })}
                 </tbody>
               </table>
               {(data?.groups.length ?? 0) === 0 && (

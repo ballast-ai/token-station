@@ -12731,6 +12731,14 @@ samp {
 .usage-source-option { display: flex; align-items: center; gap: 8px; }
 .usage-source-option input { accent-color: var(--signal); }
 .usage-model-agents { color: var(--muted); }
+.usage-table.usage-model-ranking tbody tr[data-highlighted="true"] { background: var(--signal-soft); }
+.usage-model-ranking tr:focus-visible { outline: 2px solid var(--signal); outline-offset: -2px; }
+.usage-model-share {
+  margin-inline-start: 8px;
+  color: var(--signal);
+  font-weight: 650;
+}
+.usage-model-share[aria-hidden="true"] { visibility: hidden; }
 
 .usage-filter-toggle {
   min-height: 34px;

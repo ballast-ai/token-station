@@ -269,6 +269,8 @@ pub(crate) struct UsageDashboardView {
     models: Vec<String>,
     model_agents: BTreeMap<String, Vec<String>>,
     trend_agents: Vec<(u64, String, u64)>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    trend_models: Vec<(u64, String, u64)>,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     codex_history_partial: bool,
 }
@@ -399,6 +401,7 @@ fn usage_dashboard(
         models: report.models,
         model_agents: report.model_agents,
         trend_agents: report.trend_agents,
+        trend_models: report.trend_models,
         codex_history_partial,
     })
 }

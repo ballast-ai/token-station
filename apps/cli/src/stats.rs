@@ -342,6 +342,7 @@ pub struct DashboardReport {
     pub models: Vec<String>,
     pub model_agents: BTreeMap<String, Vec<String>>,
     pub trend_agents: Vec<(u64, String, u64)>,
+    pub trend_models: Vec<(u64, String, u64)>,
 }
 
 /// Combines one bounded receipt snapshot with read-only native observations.
@@ -408,6 +409,7 @@ fn summarize_dashboard(rows: Vec<&Row>, query: DashboardQuery<'_>) -> DashboardR
     let mut models = BTreeSet::new();
     let mut model_agents = BTreeMap::<String, BTreeSet<String>>::new();
     let mut trend_agents = BTreeMap::<(u64, String), u64>::new();
+    let mut trend_models = BTreeMap::<(u64, String), u64>::new();
     let mut selected = Vec::new();
     for row in rows {
         if query
@@ -460,6 +462,10 @@ fn summarize_dashboard(rows: Vec<&Row>, query: DashboardQuery<'_>) -> DashboardR
                 let agent = row.key(GroupBy::Agent);
                 let total = trend_agents.entry((time, agent)).or_default();
                 *total = total.saturating_add(tokens);
+                let model_total = trend_models
+                    .entry((time, row.key(GroupBy::Model)))
+                    .or_default();
+                *model_total = model_total.saturating_add(tokens);
             }
         }
     }
@@ -475,6 +481,10 @@ fn summarize_dashboard(rows: Vec<&Row>, query: DashboardQuery<'_>) -> DashboardR
         trend_agents: trend_agents
             .into_iter()
             .map(|((time, agent), tokens)| (time, agent, tokens))
+            .collect(),
+        trend_models: trend_models
+            .into_iter()
+            .map(|((time, model), tokens)| (time, model, tokens))
             .collect(),
     }
 }
@@ -1601,6 +1611,10 @@ mod tests {
         assert_eq!(report.usage.groups[1].0, "grok-build");
         assert!(report.models.iter().any(|model| model == "grok-model"));
         assert_eq!(report.model_agents["grok-model"], ["grok-build"]);
+        assert_eq!(
+            report.trend_models,
+            [(0, "grok-model".to_owned(), 14), (0, "m1".to_owned(), 50)]
+        );
         let local_only = collect_dashboard(
             &path,
             DashboardQuery {
@@ -1616,6 +1630,20 @@ mod tests {
         assert_eq!(local_only.usage.total.requests, 1);
         assert_eq!(local_only.usage.total.p95_latency_ms, 0);
         assert_eq!(local_only.usage.total.cost_micros, None);
+        assert_eq!(local_only.trend_models, [(0, "m1".to_owned(), 25)]);
+        let filtered = collect_dashboard(
+            &path,
+            DashboardQuery {
+                filter: StatsFilter {
+                    model: Some("grok-model"),
+                    ..Default::default()
+                },
+                ..query
+            },
+            Vec::new(),
+        )
+        .unwrap();
+        assert_eq!(filtered.trend_models, [(0, "grok-model".to_owned(), 14)]);
         drop(store);
         std::fs::remove_file(path).unwrap();
     }
