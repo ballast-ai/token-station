@@ -22,7 +22,7 @@ import UsageAgentTrend from "../components/UsageAgentTrend";
 import { useLocalizedCopy, type LocalizedCopy } from "../components/LanguageProvider";
 import { humanizeAppError } from "../errors";
 import { useErrorToast } from "../components/ErrorToast";
-import { RefreshCw, SlidersHorizontal } from "lucide-react";
+import { Database, RefreshCw, SlidersHorizontal } from "lucide-react";
 import { cacheMetric, costCoverage, formatUsd, tokenMetric, formatUsageValue, usageCoverageLabel, type TokenMetricKey, type CacheMetricKey } from "../usagePresentation";
 import { Button } from "../components/ui/button";
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle, DialogTrigger } from "../components/ui/dialog";
@@ -63,6 +63,12 @@ function compact(value: number, locale: string, digits = 1): string {
     notation: "compact",
     maximumFractionDigits: digits,
   }).format(value);
+}
+
+function overviewTokenCount(value: number, locale: string): string {
+  if (value < 1_000_000) return value.toLocaleString(locale);
+  const millions = (value / 1_000_000).toLocaleString(locale, { maximumFractionDigits: 2 });
+  return `${millions}M`;
 }
 
 function cost(micros: number | null): string {
@@ -141,13 +147,11 @@ function budgetWarning(
   return parts.join(" · ");
 }
 
-function ToneIcon({ type }: { type: "token" | "request" | "cost" | "success" | "latency" }) {
+function ToneIcon({ type }: { type: "token" | "request" | "cost" }) {
   const paths = {
     token: <path d="M11 2 4.5 11H10l-1 7 6.5-9H10l1-7Z" />,
     request: <><path d="M3 10h4l2-6 3 12 2-6h4" /><path d="M3 18h15" /></>,
     cost: <><circle cx="11" cy="11" r="8" /><path d="M13.8 7.7c-.7-.6-1.6-.9-2.7-.9-1.5 0-2.5.7-2.5 1.8 0 2.8 5.3 1.2 5.3 4 0 1.1-1 2-2.7 2-1.2 0-2.3-.4-3.1-1.1M11 5.2v11.6" /></>,
-    success: <><circle cx="11" cy="11" r="8" /><path d="m7.5 11 2.2 2.2 4.8-5" /></>,
-    latency: <><circle cx="11" cy="11" r="8" /><path d="M11 6v5l3 2" /></>,
   };
   return <svg className={`usage-tone-icon ${type}`} viewBox="0 0 22 22" aria-hidden="true">{paths[type]}</svg>;
 }
@@ -436,7 +440,8 @@ export default function Stats({ onBack, embedded = false, onOpenManagement, prov
   }, [loadDashboard, refreshInterval]);
 
   const aggregate = data?.total ?? EMPTY_AGG;
-  const totalTokens = tokenMetric(aggregate, "total").value;
+  const tokenTotal = tokenMetric(aggregate, "total");
+  const totalTokens = tokenTotal.value;
   const hasFilters = Boolean(agentFilter || upstreamFilter || modelFilter);
   const displayName = (id: string) =>
     id === "(unrouted)" ? groupDisplayName(id, "agent", copy)
@@ -697,22 +702,35 @@ export default function Stats({ onBack, embedded = false, onOpenManagement, prov
             <div className="usage-primary-metric">
               <ToneIcon type="token" />
               <div>
-                <span>{aggregate.legacy_input_requests > 0
-                  ? copy("Reported tokens", "上报 Token", "回報 Token", "報告トークン")
-                  : copy("Total tokens", "总 Token", "總 Token", "合計トークン")}</span>
-                <strong title={totalTokens == null ? undefined : totalTokens.toLocaleString(language)}>{totalTokens == null ? copy("Not reported", "未上报", "未回報", "未報告") : totalTokens.toLocaleString(language)}</strong>
-                <small>{totalTokens == null ? "" : "≈ "}{formatUsageValue(tokenMetric(aggregate, "total"), (value) => compact(value, language, 2), copy)} · {aggregate.legacy_input_requests > 0
+                <span>Token</span>
+                <strong title={totalTokens?.toLocaleString(language)}>
+                  {totalTokens == null ? copy("Not reported", "未上报", "未回報", "未報告") : overviewTokenCount(totalTokens, language)}
+                </strong>
+                <small>{aggregate.legacy_input_requests > 0
                   ? copy("reported input + output", "上游输入 + 输出", "上游輸入 + 輸出", "報告された入力 + 出力")
-                  : copy("input + output", "输入 + 输出", "輸入 + 輸出", "入力 + 出力")}</small>
+                  : copy("input + output", "输入 + 输出", "輸入 + 輸出", "入力 + 出力")}
+                  {totalTokens != null && !tokenTotal.complete && copy(" · Partially reported", " · 部分上报", " · 部分回報", " · 一部報告")}
+                </small>
               </div>
             </div>
             <div className="usage-kpi-grid">
-              <div><ToneIcon type="request" /><span>{(aggregate.local_session_requests ?? 0) > 0
-                ? copy("Usage records", "用量记录", "用量記錄", "使用量レコード")
-                : copy("Requests", "请求", "請求", "リクエスト")}</span><strong>{aggregate.requests.toLocaleString(language)}</strong></div>
-              <div><ToneIcon type="cost" /><span>{copy("Known cost · USD", "已知成本 · USD", "已知成本 · USD", "既知のコスト · USD")}</span><strong>{cost(aggregate.cost_micros)}</strong></div>
-              <div><ToneIcon type="success" /><span>{copy("Success rate", "成功率", "成功率", "成功率")}</span><strong>{successRate(aggregate)}</strong></div>
-              <div><ToneIcon type="latency" /><span>{copy("p95 latency", "p95 延迟", "p95 延遲", "p95 レイテンシー")}</span><strong>{aggregate.requests > (aggregate.local_session_requests ?? 0) ? latency(aggregate.p95_latency_ms) : "—"}</strong></div>
+              <div>
+                <ToneIcon type="request" />
+                <span>{copy("Requests", "请求", "請求", "リクエスト")}</span>
+                <strong title={(aggregate.local_session_requests ?? 0) > 0 ? copy(
+                  "Includes local session usage records", "包含本机会话用量记录", "包含本機工作階段用量記錄", "ローカルセッションの使用量レコードを含みます",
+                ) : undefined}>{aggregate.requests.toLocaleString(language)}</strong>
+              </div>
+              <div>
+                <ToneIcon type="cost" />
+                <span>{copy("Cost", "费用", "費用", "費用")}</span>
+                <strong title={usageCoverageLabel(aggregate, copy)}>{cost(aggregate.cost_micros)}</strong>
+              </div>
+              <div>
+                <Database className="usage-tone-icon cache" aria-hidden="true" />
+                <span>{copy("Cache hit rate", "缓存命中率", "快取命中率", "キャッシュヒット率")}</span>
+                <strong>{cacheRate(aggregate)}</strong>
+              </div>
             </div>
           </section>
 
