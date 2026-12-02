@@ -98,7 +98,11 @@ pub fn snapshot_database(source: &Path, destination: &Path) -> Result<(), String
         )
     })?;
     connection
-        .backup(rusqlite::MAIN_DB, destination, None)
+        .backup(
+            rusqlite::MAIN_DB,
+            destination,
+            None::<fn(rusqlite::backup::Progress)>,
+        )
         .map_err(|error| {
             format!(
                 "metrics snapshot `{}` -> `{}`: {error}",
