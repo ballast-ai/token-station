@@ -32,7 +32,9 @@ mod dock_icon;
 mod jev_commands;
 #[cfg(test)]
 mod lib_tests;
+mod local_usage;
 mod model_test;
+mod plan_quota;
 mod price_sync;
 mod pricing_commands;
 mod provider_commands;
@@ -553,6 +555,8 @@ pub fn run() {
             set_quota_plan,
             set_quota_plan_full,
             get_quota_snapshot,
+            plan_quota::get_plan_quotas,
+            plan_quota::set_grok_plan_linked,
             edit_provider,
             edit_provider_with_credential,
             discover_provider_models,
@@ -608,6 +612,9 @@ pub fn run() {
             set_settings,
             get_egress,
             get_stats,
+            get_usage_dashboard,
+            get_local_usage_sources,
+            set_local_usage_source,
             get_agent_budgets,
             set_agent_budget,
             remove_agent_budget,

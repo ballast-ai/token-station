@@ -4,7 +4,7 @@ import type { AggView } from "../api";
 import { useLocalizedCopy } from "./LanguageProvider";
 import { cacheMetric, costCoverage, formatUsd, tokenMetric, formatUsageValue, usageCoverageLabel } from "../usagePresentation";
 
-export type UsageTrendRange = "24h" | "7d" | "30d" | "all";
+export type UsageTrendRange = "24h" | "7d" | "30d" | "all" | "today" | "calendar-7d" | "calendar-30d";
 
 interface UsageTrendChartProps {
   groups: [string, AggView][];
@@ -108,11 +108,23 @@ export function normalizeBuckets(
   range: UsageTrendRange,
   nowMs: number,
 ): { buckets: TrendBucket[]; unit: "hour" | "day" } {
-  const unit = range === "24h" ? "hour" : "day";
+  const unit = range === "24h" || range === "today" ? "hour" : "day";
   const indexed = new Map<number, AggView>();
   for (const [raw, aggregate] of groups) {
     const timestamp = Number(raw);
     if (Number.isFinite(timestamp)) indexed.set(bucketStart(timestamp, unit), aggregate);
+  }
+
+  if (range === "today" || range === "calendar-7d" || range === "calendar-30d") {
+    const midnight = bucketStart(nowMs, "day");
+    const dayCount = range === "today" ? 1 : range === "calendar-7d" ? 7 : 30;
+    const start = shiftBucket(midnight, "day", 1 - dayCount);
+    const end = shiftBucket(midnight, "day", 1);
+    const buckets: TrendBucket[] = [];
+    for (let timestamp = start; timestamp < end; timestamp = shiftBucket(timestamp, unit, 1)) {
+      buckets.push({ key: String(timestamp), timestamp, aggregate: indexed.get(timestamp) ?? EMPTY_AGGREGATE });
+    }
+    return { unit, buckets };
   }
 
   const duration = range === "24h" ? 86_400_000 : range === "7d" ? 7 * 86_400_000 : range === "30d" ? 30 * 86_400_000 : null;

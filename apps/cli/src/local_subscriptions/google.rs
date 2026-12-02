@@ -1,5 +1,5 @@
 //! References local Google logins. Tokens are never stored in Token Station records.
-use super::{AccountView, Connection, Kind, Model};
+use super::{AccountView, Connection, Kind, Model, UsageWindow};
 use base64::{
     Engine as _,
     engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD},
@@ -31,6 +31,7 @@ pub struct AccountManager {
     kind: Kind,
     endpoints: Endpoints,
     cache: Arc<Mutex<BTreeMap<String, CachedToken>>>,
+    timeout: Duration,
 }
 struct CachedToken {
     access: String,
@@ -138,6 +139,7 @@ impl AccountManager {
             kind,
             endpoints: Endpoints::default(),
             cache: Arc::new(Mutex::new(BTreeMap::new())),
+            timeout: Duration::from_secs(30),
         }
     }
     fn valid_kind(&self) -> Result<()> {
@@ -148,9 +150,9 @@ impl AccountManager {
         }
         Ok(())
     }
-    fn agent() -> ureq::Agent {
+    fn agent(&self) -> ureq::Agent {
         ureq::Agent::config_builder()
-            .timeout_global(Some(Duration::from_secs(30)))
+            .timeout_global(Some(self.timeout))
             .max_redirects(0)
             .http_status_as_error(false)
             .build()
@@ -180,7 +182,8 @@ impl AccountManager {
         let url = format!("{base}/v1internal:{method}");
         let payload = body.to_string();
         drop(body);
-        let reply = Self::agent()
+        let reply = self
+            .agent()
             .post(&url)
             .header("Authorization", &format!("Bearer {access}"))
             .header("Content-Type", "application/json")
@@ -227,7 +230,8 @@ impl AccountManager {
                 ("client_secret", secret),
             ]);
             let payload = form.finish();
-            let reply = Self::agent()
+            let reply = self
+                .agent()
                 .post(&self.endpoints.token)
                 .header("Content-Type", "application/x-www-form-urlencoded")
                 .send(payload.as_bytes())
@@ -240,7 +244,8 @@ impl AccountManager {
                 return Err(failure());
             }
         }
-        let reply = Self::agent()
+        let reply = self
+            .agent()
             .get(&self.endpoints.user)
             .header("Authorization", &format!("Bearer {}", login.access))
             .call()
@@ -662,6 +667,38 @@ impl AccountManager {
         let (_, mut login, _) = self.bound(id)?;
         Ok(std::mem::take(&mut login.access))
     }
+    /// Reads quota metadata for the bound workspace without discovering models or onboarding.
+    /// # Errors
+    /// The account, project, provider response, or usage data cannot be verified.
+    pub fn usage_windows(&self, id: &str, project: &str) -> Result<Vec<UsageWindow>> {
+        if project.is_empty() || project.len() > 256 || project.chars().any(char::is_control) {
+            return Err(failure());
+        }
+        let mut reader = self.clone();
+        reader.timeout = Duration::from_secs(5);
+        let (record, login, generation) = reader.bound(id)?;
+        let payload = match reader.kind {
+            Kind::GeminiCli => reader.post(
+                &login.access,
+                &reader.endpoints.prod,
+                "retrieveUserQuota",
+                json!({"project":project}),
+            )?,
+            Kind::Antigravity => reader.post(
+                &login.access,
+                &reader.endpoints.daily,
+                "fetchAvailableModels",
+                json!({"project":project}),
+            )?,
+            _ => return Err(failure()),
+        };
+        reader.verify_bound(&record, generation)?;
+        Ok(parse_usage_windows(
+            self.kind,
+            &payload,
+            now().saturating_mul(1000),
+        ))
+    }
     /// # Errors
     /// The local login, protected reference, or Google account cannot be verified.
     pub fn disconnect(&self, id: &str) -> Result<()> {
@@ -804,6 +841,103 @@ impl AccountManager {
         };
         Ok((project, models))
     }
+}
+
+fn parse_usage_windows(kind: Kind, payload: &Value, observed_at_ms: u64) -> Vec<UsageWindow> {
+    let mut windows = BTreeMap::new();
+    let mut insert = |id: &str, label: Option<&str>, bucket: &Value| {
+        if id.is_empty()
+            || id.len() > 160
+            || id.starts_with("chat_")
+            || id.starts_with("tab_")
+            || id.ends_with("_vertex")
+            || id.chars().any(char::is_control)
+        {
+            return;
+        }
+        let Some(fraction) = bucket["remainingFraction"]
+            .as_f64()
+            .filter(|fraction| (0.0..=1.0).contains(fraction))
+        else {
+            return;
+        };
+        let unit = match bucket["tokenType"].as_str() {
+            Some("REQUESTS") => " · Requests",
+            Some("INPUT_TOKENS") => " · Input tokens",
+            Some("OUTPUT_TOKENS") => " · Output tokens",
+            _ => "",
+        };
+        let label = label
+            .filter(|label| {
+                !label.trim().is_empty()
+                    && label.len() <= 160
+                    && !label.chars().any(char::is_control)
+            })
+            .unwrap_or(id);
+        let label = format!("{label}{unit}");
+        let reset_at_ms = bucket["resetTime"].as_str().and_then(|value| {
+            let time =
+                time::OffsetDateTime::parse(value, &time::format_description::well_known::Rfc3339)
+                    .ok()?;
+            (time.unix_timestamp_nanos() / 1_000_000).try_into().ok()
+        });
+        windows.entry((id.to_owned(), unit)).or_insert(UsageWindow {
+            label,
+            remaining_percent: fraction * 100.0,
+            reset_at_ms,
+            observed_at_ms,
+        });
+    };
+    match kind {
+        Kind::GeminiCli => {
+            if let Some(buckets) = payload["buckets"].as_array() {
+                for bucket in buckets.iter().take(128) {
+                    if let Some(id) = bucket["modelId"].as_str() {
+                        insert(id, None, bucket);
+                    }
+                }
+            }
+        }
+        Kind::Antigravity => {
+            if let Some(models) = payload["models"].as_object() {
+                for (id, model) in models
+                    .iter()
+                    .filter(|(_, model)| model["disabled"] != true)
+                    .take(128)
+                {
+                    insert(id, model["displayName"].as_str(), &model["quotaInfo"]);
+                }
+            }
+        }
+        _ => {}
+    }
+    windows.into_values().collect()
+}
+
+#[cfg(test)]
+#[test]
+fn quota_parser_uses_explicit_allowances_with_zero_and_full_remaining() {
+    let demo = json!({"models": {
+        "model_full":{"displayName":"Full", "quotaInfo":{"remainingFraction":1.0,"resetTime":"2026-12-02T04:00:00Z"}},
+        "model_empty":{"quotaInfo":{"remainingFraction":0}},
+        "model_missing":{"maxTokens":100_000},
+        "model_disabled":{"disabled":true,"quotaInfo":{"remainingFraction":0.5}},
+        "model_bad":{"quotaInfo":{"remainingFraction":50}}
+    }});
+    let rows = parse_usage_windows(Kind::Antigravity, &demo, 42);
+    assert_eq!(rows.len(), 2);
+    assert!(rows[0].remaining_percent.abs() < f64::EPSILON);
+    assert!((rows[1].remaining_percent - 100.0).abs() < f64::EPSILON);
+    assert_eq!(rows[1].observed_at_ms, 42);
+    assert!(rows[1].reset_at_ms.is_some());
+    let rows = parse_usage_windows(
+        Kind::GeminiCli,
+        &json!({"buckets":[
+            {"modelId":"test-model","tokenType":"REQUESTS","remainingFraction":1.0}
+        ]}),
+        50,
+    );
+    assert_eq!(rows[0].label, "test-model · Requests");
 }
 #[allow(
     clippy::too_many_lines,

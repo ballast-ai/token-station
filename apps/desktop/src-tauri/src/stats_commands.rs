@@ -150,19 +150,7 @@ pub(crate) fn get_stats(
             u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)
         });
     let cutoff = stats::cutoff_from_since(&since, now_ms)?;
-    let group = match by.as_deref() {
-        None | Some("") => None,
-        Some("agent") => Some(stats::GroupBy::Agent),
-        Some("upstream") => Some(stats::GroupBy::Upstream),
-        Some("model") => Some(stats::GroupBy::Model),
-        Some("pool") => Some(stats::GroupBy::Pool),
-        Some("status") => Some(stats::GroupBy::Status),
-        Some("hour") => Some(stats::GroupBy::Hour),
-        Some("day") => Some(stats::GroupBy::Day),
-        Some("engine") => Some(stats::GroupBy::Engine),
-        Some("fallback") => Some(stats::GroupBy::Fallback),
-        Some(other) => return Err(format!("未知分组 `{other}`")),
-    };
+    let group = parse_group(by.as_deref())?;
     let report = stats::collect_filtered(
         &db,
         cutoff,
@@ -175,7 +163,27 @@ pub(crate) fn get_stats(
             model: model.as_deref(),
         },
     )?;
-    Ok(StatsView {
+    Ok(stats_view(&report, by, false))
+}
+
+fn parse_group(by: Option<&str>) -> Result<Option<stats::GroupBy>, String> {
+    Ok(match by {
+        None | Some("") => None,
+        Some("agent") => Some(stats::GroupBy::Agent),
+        Some("upstream") => Some(stats::GroupBy::Upstream),
+        Some("model") => Some(stats::GroupBy::Model),
+        Some("pool") => Some(stats::GroupBy::Pool),
+        Some("status") => Some(stats::GroupBy::Status),
+        Some("hour") => Some(stats::GroupBy::Hour),
+        Some("day") => Some(stats::GroupBy::Day),
+        Some("engine") => Some(stats::GroupBy::Engine),
+        Some("fallback") => Some(stats::GroupBy::Fallback),
+        Some(other) => return Err(format!("未知分组 `{other}`")),
+    })
+}
+
+fn stats_view(report: &stats::Report, by: Option<String>, empty: bool) -> StatsView {
+    StatsView {
         total: AggView::from(&report.total),
         groups: report
             .groups
@@ -183,7 +191,168 @@ pub(crate) fn get_stats(
             .map(|(k, a)| (k.clone(), AggView::from(a)))
             .collect(),
         by,
-        empty: false,
+        empty,
+    }
+}
+
+fn local_usage_preferences(data_dir: &Path) -> Result<Vec<String>, String> {
+    let path = data_dir.join("local-usage-sources.json");
+    let metadata = match std::fs::symlink_metadata(&path) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        result => result.map_err(|_| "Cannot read local usage settings.".to_owned())?,
+    };
+    if metadata.len() > 4096 {
+        return Err("Local usage settings are too large.".to_owned());
+    }
+    token_station_private_fs::verify_private_file(&path)
+        .map_err(|_| "Cannot verify local usage settings.".to_owned())?;
+    let bytes = std::fs::read(&path).map_err(|_| "Cannot read local usage settings.".to_owned())?;
+    let selected: Vec<String> = serde_json::from_slice(&bytes)
+        .map_err(|_| "Cannot parse local usage settings.".to_owned())?;
+    Ok(local_usage::SUPPORTED_AGENTS
+        .iter()
+        .copied()
+        .filter(|agent| selected.iter().any(|selected| selected == agent))
+        .map(str::to_owned)
+        .collect())
+}
+
+#[tauri::command]
+pub(crate) fn get_local_usage_sources(
+    state: State<'_, AppStateManaged>,
+) -> Result<Vec<String>, String> {
+    local_usage_preferences(&state.0.lock().unwrap().data_dir())
+}
+
+#[tauri::command]
+pub(crate) fn set_local_usage_source(
+    state: State<'_, AppStateManaged>,
+    agent_id: String,
+    enabled: bool,
+) -> Result<Vec<String>, String> {
+    if !local_usage::SUPPORTED_AGENTS.contains(&agent_id.as_str()) {
+        return Err("Unknown local usage source.".to_owned());
+    }
+    let state = state.0.lock().unwrap();
+    state.ensure_editable()?;
+    let data_dir = state.data_dir();
+    let mut selected = local_usage_preferences(&data_dir)?;
+    if enabled && !selected.contains(&agent_id) {
+        selected.push(agent_id);
+    } else if !enabled {
+        selected.retain(|source| source != &agent_id);
+    }
+    let content = serde_json::to_vec(&selected).map_err(|error| error.to_string())?;
+    token_station_private_fs::write_atomic_private(
+        &data_dir.join("local-usage-sources.json"),
+        &content,
+    )
+    .map_err(|_| "Cannot save local usage settings.".to_owned())?;
+    Ok(selected)
+}
+
+#[derive(Deserialize)]
+pub(crate) struct UsageDashboardRequest {
+    since: String,
+    group_by: String,
+    source: stats::UsageSource,
+    agent_id: Option<String>,
+    upstream: Option<String>,
+    model: Option<String>,
+}
+
+#[derive(Serialize)]
+pub(crate) struct UsageDashboardView {
+    usage: StatsView,
+    trend: StatsView,
+    upstreams: Vec<String>,
+    models: Vec<String>,
+    model_agents: BTreeMap<String, Vec<String>>,
+    trend_agents: Vec<(u64, String, u64)>,
+}
+
+#[tauri::command]
+pub(crate) async fn get_usage_dashboard(
+    state: State<'_, AppStateManaged>,
+    request: UsageDashboardRequest,
+) -> Result<UsageDashboardView, String> {
+    let data_dir = state.0.lock().unwrap().data_dir();
+    tauri::async_runtime::spawn_blocking(move || usage_dashboard(&data_dir, request))
+        .await
+        .map_err(|_| "Cannot read the usage dashboard.".to_owned())?
+}
+
+fn usage_dashboard(
+    data_dir: &Path,
+    request: UsageDashboardRequest,
+) -> Result<UsageDashboardView, String> {
+    let now_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |duration| {
+            duration.as_millis().try_into().unwrap_or(u64::MAX)
+        });
+    let cutoff_ms = stats::cutoff_from_since(&request.since, now_ms)?;
+    let until_ms = now_ms.saturating_add(1);
+    let group_by = parse_group(Some(&request.group_by))?.unwrap_or(stats::GroupBy::Model);
+    let trend_by = match request.since.as_str() {
+        "today" | "24h" => stats::GroupBy::Hour,
+        _ => stats::GroupBy::Day,
+    };
+    let local = if request.source == stats::UsageSource::Gateway {
+        Vec::new()
+    } else {
+        let enabled = local_usage_preferences(data_dir).unwrap_or_default();
+        let scan_cutoff = cutoff_ms
+            .unwrap_or(0)
+            .max(stats::cutoff_from_since("calendar-30d", now_ms)?.unwrap_or(0));
+        local_usage::collect_enabled(&enabled, scan_cutoff, until_ms)
+            .into_iter()
+            .map(|row| stats::LocalUsageRow {
+                agent_id: row.agent_id.to_owned(),
+                model: row.model,
+                observed_at_ms: row.observed_at_ms,
+                request_id: row.request_id,
+                via_gateway: row.via_gateway,
+                input_tokens: row.input_tokens,
+                output_tokens: row.output_tokens,
+                cache_read_tokens: row.cache_read_tokens,
+                cache_write_tokens: row.cache_write_tokens,
+                reasoning_tokens: row.reasoning_tokens,
+            })
+            .collect()
+    };
+    let report = stats::collect_dashboard(
+        &data_dir.join("metrics.sqlite"),
+        stats::DashboardQuery {
+            cutoff_ms,
+            until_ms,
+            group_by,
+            trend_by,
+            source: request.source,
+            filter: stats::StatsFilter {
+                agent_id: request.agent_id.as_deref(),
+                upstream: request.upstream.as_deref(),
+                model: request.model.as_deref(),
+                ..Default::default()
+            },
+        },
+        local,
+    )?;
+    Ok(UsageDashboardView {
+        usage: stats_view(
+            &report.usage,
+            Some(group_by.label().into()),
+            report.usage.total.requests == 0,
+        ),
+        trend: stats_view(
+            &report.trend,
+            Some(trend_by.label().into()),
+            report.trend.total.requests == 0,
+        ),
+        upstreams: report.providers,
+        models: report.models,
+        model_agents: report.model_agents,
+        trend_agents: report.trend_agents,
     })
 }
 

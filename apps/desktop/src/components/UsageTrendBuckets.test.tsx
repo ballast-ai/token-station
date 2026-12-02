@@ -80,6 +80,27 @@ describe("usage trend time boundaries", () => {
   });
 
   it.each([
+    ["2026-03-08T13:35:00-04:00", "2026-03-08T00:00:00-05:00", 23],
+    ["2026-11-01T13:35:00-05:00", "2026-11-01T00:00:00-04:00", 25],
+  ])("uses local midnight and the true length of Today at %s", (now, start, count) => {
+    const { buckets, unit } = normalizeBuckets([], "today", Date.parse(now));
+    expect(unit).toBe("hour");
+    expect(buckets[0].timestamp).toBe(Date.parse(start));
+    expect(buckets).toHaveLength(count);
+  });
+
+  it.each([
+    ["calendar-7d", "2026-03-03T00:00:00-05:00", 7],
+    ["calendar-30d", "2026-02-08T00:00:00-05:00", 30],
+  ] as const)("includes today in the exact number of local days for %s", (range, start, count) => {
+    const now = Date.parse("2026-03-09T00:30:00-04:00");
+    const { buckets, unit } = normalizeBuckets([], range, now);
+    expect(unit).toBe("day");
+    expect(buckets[0].timestamp).toBe(Date.parse(start));
+    expect(buckets).toHaveLength(count);
+  });
+
+  it.each([
     ["spring forward", "2026-03-08T13:35:00-04:00"],
     ["fall back", "2026-11-01T13:35:00-05:00"],
     ["the repeated current hour", "2026-11-01T01:35:00-05:00"],

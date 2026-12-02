@@ -1,6 +1,6 @@
 //! Local Claude Code subscription references and host-owned process transport.
 //! No login token is read, copied, or returned. Claude Code owns authentication.
-use super::{AccountView, Connection, Model};
+use super::{AccountView, Connection, Model, UsageWindow};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -71,8 +71,14 @@ fn valid_id(id: &str) -> bool {
     id.len() == 32 && id.bytes().all(|b| b.is_ascii_hexdigit())
 }
 fn executable() -> Option<PathBuf> {
-    std::env::var_os("PATH").and_then(|path| {
-        std::env::split_paths(&path).find_map(|dir| {
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    let native_bin = std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .map(|home| PathBuf::from(home).join(".local/bin"));
+    std::env::split_paths(&path)
+        .chain(native_bin)
+        .filter(|directory| directory.is_absolute())
+        .find_map(|dir| {
             let file = dir.join(if cfg!(windows) {
                 "claude.exe"
             } else {
@@ -90,17 +96,19 @@ fn executable() -> Option<PathBuf> {
             }
             fs::canonicalize(file).ok()
         })
-    })
 }
 fn identity(value: &Value) -> Result<Identity> {
-    if value["loggedIn"] != true {
-        return Err("missing".into());
+    match value["loggedIn"].as_bool() {
+        Some(true) => {}
+        Some(false) => return Err("signed_out".into()),
+        None => return Err("invalid_source".into()),
     }
-    if !matches!(
-        value["authMethod"].as_str(),
-        Some("claude.ai" | "oauth" | "claudeai")
-    ) {
-        return Err("api_key_only".into());
+    match value["authMethod"].as_str() {
+        Some("claude.ai" | "oauth" | "claudeai") => {}
+        Some("api_key" | "apiKey" | "api-key" | "bedrock" | "vertex" | "foundry") => {
+            return Err("api_key_only".into());
+        }
+        _ => return Err("invalid_source".into()),
     }
     let email = value["email"]
         .as_str()
@@ -321,6 +329,7 @@ impl AccountManager {
     pub fn discover(&self) -> Result<AccountView> {
         Ok(match self.status() {
             Ok(r) => Self::view(&r, "ready"),
+            Err(state) if state == "signed_out" => Self::empty("missing"),
             Err(state) => Self::empty(
                 if [
                     "missing_cli",
@@ -476,6 +485,20 @@ impl AccountManager {
         self.bound(id)?;
         Ok(format!("claude-local-reference:{id}"))
     }
+    /// Reads the active Claude Code subscription via its native read-only usage command.
+    /// # Errors
+    /// The installed client does not identify a signed-in subscription account.
+    pub fn native_usage(&self) -> Result<(AccountView, Vec<UsageWindow>)> {
+        let deadline = Instant::now() + Duration::from_secs(15);
+        let reference = self.status_with(deadline, None)?;
+        let windows = read_usage_command(&reference, deadline).unwrap_or_default();
+        // Discard readings if the active account changed while the command ran.
+        let expected = self.status_with(Instant::now() + Duration::from_secs(5), None)?;
+        if expected.id != reference.id {
+            return Ok((Self::view(&expected, "ready"), vec![]));
+        }
+        Ok((Self::view(&reference, "ready"), windows))
+    }
     /// Removes only the Token Station reference.
     /// # Errors
     /// Returns an error if the source, reference, or requested capability is unavailable.
@@ -572,6 +595,185 @@ impl AccountManager {
             .ok_or_else(|| capability("Claude subscription requests require a message body."))?;
         process::execute(&reference, body, deadline, cancellation)
     }
+}
+
+fn read_usage_command(reference: &Reference, deadline: Instant) -> Result<Vec<UsageWindow>> {
+    let work = WorkDir::new()?;
+    let mut command = command(&reference.executable, &reference.source, &work.0);
+    // Claude Code serves /usage locally. This flag would disable its usage read.
+    command
+        .env_remove("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC")
+        .args([
+            "--print",
+            "/usage",
+            "--output-format",
+            "json",
+            "--verbose",
+            "--tools",
+            "",
+            "--strict-mcp-config",
+            "--mcp-config",
+            r#"{"mcpServers":{}}"#,
+            "--setting-sources",
+            "",
+            "--no-session-persistence",
+            "--settings",
+            r#"{"disableAllHooks":true,"enabledPlugins":{}}"#,
+        ]);
+    let mut process = Process::spawn(&mut command, deadline, None)?;
+    let output = output_channel(&mut process)?;
+    process.close_input();
+    let mut buffer = String::new();
+    while Instant::now() < deadline {
+        match output.recv_timeout(Duration::from_millis(25)) {
+            Ok(Ok(line)) => buffer.push_str(&line),
+            Ok(Err(_)) => return Err("Cannot read Claude Code usage.".into()),
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                let response: Value = serde_json::from_str(&buffer).map_err(local_error)?;
+                return Ok(parse_usage_report(&response, unix_millis()));
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+        }
+    }
+    Err("Claude Code usage read timed out.".into())
+}
+
+fn unix_millis() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()
+        .and_then(|duration| duration.as_millis().try_into().ok())
+        .unwrap_or_default()
+}
+
+fn parse_usage_report(response: &Value, observed_at_ms: u64) -> Vec<UsageWindow> {
+    let Some(messages) = response.as_array() else {
+        return vec![];
+    };
+    let mut result = BTreeMap::new();
+    for event in messages {
+        if event["type"] != "usage_report" && event["subtype"] != "usage_report" {
+            continue;
+        }
+        let Some(windows) = event["rate_limits"]["limits"].as_array() else {
+            continue;
+        };
+        for window in windows.iter().take(32) {
+            let label = match window["kind"].as_str() {
+                Some("session") => "5 h".into(),
+                Some("weekly_all") => "7 d".into(),
+                Some("weekly_scoped") => {
+                    let Some(model) = window["model"].as_str().filter(|model| {
+                        !model.is_empty()
+                            && model.len() <= 160
+                            && !model.chars().any(char::is_control)
+                    }) else {
+                        continue;
+                    };
+                    format!("{model} · 7 d")
+                }
+                _ => continue,
+            };
+            let Some(percent) = window["percent"]
+                .as_f64()
+                .filter(|percent| (0.0..=100.0).contains(percent))
+            else {
+                continue;
+            };
+            let reset_at_ms = window["resets_at"].as_str().and_then(|value| {
+                let reset = time::OffsetDateTime::parse(
+                    value,
+                    &time::format_description::well_known::Rfc3339,
+                )
+                .ok()?;
+                (reset.unix_timestamp_nanos() / 1_000_000).try_into().ok()
+            });
+            result.insert(
+                label.clone(),
+                UsageWindow {
+                    label,
+                    remaining_percent: 100.0 - percent,
+                    reset_at_ms,
+                    observed_at_ms,
+                },
+            );
+        }
+    }
+    if result.is_empty() {
+        // Older Claude Code versions provide the same values as their native
+        // command text, but the locale-specific reset need not be guessed.
+        let Some(text) = messages
+            .iter()
+            .find(|event| {
+                event["type"] == "result"
+                    && event["subtype"] == "success"
+                    && event["is_error"] != true
+            })
+            .and_then(|event| event["result"].as_str())
+        else {
+            return vec![];
+        };
+        for line in text.lines() {
+            let Some((heading, body)) = line.trim().split_once(": ") else {
+                continue;
+            };
+            let label = match heading {
+                "Current session" => "5 h",
+                "Current week" | "Current week (all models)" => "7 d",
+                "Current week (Sonnet only)" => "Sonnet · 7 d",
+                "Current week (Opus only)" => "Opus · 7 d",
+                _ => continue,
+            };
+            let Some((percent, _)) = body.split_once("% used") else {
+                continue;
+            };
+            let Ok(percent) = percent.parse::<f64>() else {
+                continue;
+            };
+            if (0.0..=100.0).contains(&percent) {
+                result.insert(
+                    label.into(),
+                    UsageWindow {
+                        label: label.into(),
+                        remaining_percent: 100.0 - percent,
+                        reset_at_ms: None,
+                        observed_at_ms,
+                    },
+                );
+            }
+        }
+    }
+    result.into_values().collect()
+}
+
+#[cfg(test)]
+#[test]
+fn usage_report_excludes_paid_overages_and_falls_back_to_native_text() {
+    let values = parse_usage_report(
+        &json!([
+            {"type":"system","subtype":"usage_report","rate_limits":{"limits":[
+                {"kind":"session","percent":51.5,"resets_at":"2026-12-02T04:00:00Z"},
+                {"kind":"weekly_all","percent":100},
+                {"kind":"weekly_scoped","percent":0,"model":"Sonnet"},
+                {"kind":"extra_usage","percent":17}
+            ]}}
+        ]),
+        42,
+    );
+    assert_eq!(values.len(), 3);
+    assert!((values[0].remaining_percent - 48.5).abs() < f64::EPSILON);
+    assert!(values[0].reset_at_ms.is_some());
+    assert!(values[1].remaining_percent.abs() < f64::EPSILON);
+    assert_eq!(values[2].label, "Sonnet · 7 d");
+    let text = parse_usage_report(
+        &json!([{
+            "type":"result","subtype":"success","result":"Current session: 64% used · resets 9pm\nCurrent week (all models): 10% used"
+        }]),
+        44,
+    );
+    assert_eq!(text.len(), 2);
+    assert!(text[0].reset_at_ms.is_none());
+    assert!((text[0].remaining_percent - 36.0).abs() < f64::EPSILON);
 }
 
 #[path = "claude/process.rs"]

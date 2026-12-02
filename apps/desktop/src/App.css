@@ -12720,6 +12720,20 @@ samp {
   gap: 10px;
 }
 
+.usage-dashboard-heading, .usage-dashboard-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.usage-dashboard-heading { justify-content: space-between; }
+.usage-dashboard-heading h2 { margin: 0; font-size: 16px; }
+.usage-dashboard-actions .usage-segmented button { white-space: nowrap; }
+.usage-source-option { display: flex; align-items: center; gap: 8px; }
+.usage-source-option input { accent-color: var(--signal); }
+.usage-model-agents { color: var(--muted); }
+
 .usage-filter-toggle {
   min-height: 34px;
   display: inline-flex;

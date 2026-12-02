@@ -5849,6 +5849,7 @@ dependencies = [
  "tauri-plugin-opener",
  "tauri-plugin-single-instance",
  "tauri-plugin-updater",
+ "time",
  "token-station-cli",
  "token-station-metrics",
  "token-station-private-fs",
