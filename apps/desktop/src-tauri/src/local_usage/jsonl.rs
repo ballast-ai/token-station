@@ -1,8 +1,12 @@
 use super::*;
+use std::collections::BTreeSet;
 
-pub(super) fn codex(root: &Path, interval: Interval) -> Vec<LocalUsage> {
+const MAX_CODEX_BYTES: u64 = 4 * 1024 * 1024 * 1024;
+const MAX_CODEX_FILE_BYTES: u64 = 512 * 1024 * 1024;
+
+pub(super) fn codex(root: &Path, interval: Interval) -> JsonlScan {
     let mut previous_rollouts = BTreeMap::new();
-    scan_jsonl(
+    scan_jsonl_bounded(
         root,
         &[("sessions", 3), ("archived_sessions", 3)],
         |path| {
@@ -11,24 +15,66 @@ pub(super) fn codex(root: &Path, interval: Interval) -> Vec<LocalUsage> {
                 .is_some_and(|name| name.starts_with("rollout-"))
         },
         interval,
+        MAX_CODEX_BYTES,
         |path, remaining, rows, room| {
             let mut state = CodexState::default();
-            read_log_lines(path, remaining, |line| {
-                state.consume(line, interval);
-                state.observations.len() < room
-            });
-            let earlier_rows = rows.len();
-            for (row, key) in state.into_rows() {
+            let mut complete =
+                read_log_lines_bounded(path, remaining, MAX_CODEX_FILE_BYTES, |line| {
+                    if !irrelevant_codex_line(line) {
+                        state.consume(line);
+                    }
+                    state.observations.len() < MAX_ROWS_PER_SOURCE
+                });
+            let before_scan = rows.len();
+            // The companion checkpoint can arrive after midnight. Match it
+            // before applying the selected range to the response timestamp.
+            for (row, key) in state
+                .into_rows()
+                .into_iter()
+                .filter(|(row, _)| interval.contains(row.observed_at_ms))
+            {
                 if let Some(key) = key {
                     let position = previous_rollouts.entry(key).or_insert(rows.len());
-                    if *position < earlier_rows {
+                    if *position < before_scan {
                         rows[*position].apply_replay(row);
                         continue;
                     }
                 }
+                if rows.len() - before_scan == room {
+                    complete = false;
+                    break;
+                }
                 rows.push(row);
             }
+            complete
         },
+    )
+}
+
+fn irrelevant_codex_line(line: &[u8]) -> bool {
+    // Only take the fast path for Codex's compact serialization. Other
+    // valid JSONL layouts still go through the normal parser.
+    let Some(timestamp) = line.strip_prefix(b"{\"timestamp\":\"") else {
+        return false;
+    };
+    let Some(position) = memchr::memchr(b'"', &timestamp[..timestamp.len().min(40)]) else {
+        return false;
+    };
+    let Some(envelope) = timestamp[position..].strip_prefix(b"\",\"type\":\"") else {
+        return false;
+    };
+    if envelope.starts_with(b"response_item\"") {
+        return true;
+    }
+    let Some(event) = envelope.strip_prefix(b"event_msg\",\"payload\":{\"type\":\"") else {
+        return false;
+    };
+    let Some(end) = memchr::memchr(b'"', &event[..event.len().min(64)]) else {
+        return false;
+    };
+    !matches!(
+        &event[..end],
+        b"task_started" | b"thread_settings_applied" | b"token_count"
     )
 }
 
@@ -58,35 +104,66 @@ pub(super) fn scan_jsonl(
     interval: Interval,
     mut parse: impl FnMut(&Path, &mut u64, &mut Vec<LocalUsage>, usize),
 ) -> Vec<LocalUsage> {
-    let mut rows = Vec::new();
-    let mut remaining_bytes = MAX_SOURCE_BYTES;
+    scan_jsonl_bounded(
+        root,
+        subdirectories,
+        file_matches,
+        interval,
+        MAX_SOURCE_BYTES,
+        |path, remaining, rows, room| {
+            parse(path, remaining, rows, room);
+            true
+        },
+    )
+    .rows
+}
+
+#[derive(Default)]
+pub(super) struct JsonlScan {
+    pub(super) rows: Vec<LocalUsage>,
+    pub(super) partial: bool,
+}
+
+fn scan_jsonl_bounded(
+    root: &Path,
+    subdirectories: &[(&str, usize)],
+    file_matches: impl Fn(&Path) -> bool,
+    interval: Interval,
+    mut remaining_bytes: u64,
+    mut parse: impl FnMut(&Path, &mut u64, &mut Vec<LocalUsage>, usize) -> bool,
+) -> JsonlScan {
+    let mut scan = JsonlScan::default();
     let Ok(root) = root.canonicalize() else {
-        return rows;
+        return scan;
     };
     let mut files = Vec::new();
     for (subdirectory, depth) in subdirectories {
         let source = root.join(subdirectory);
-        files.extend(discover_files(&source, *depth, |path, metadata| {
+        let (discovered, partial) = discover_files_bounded(&source, *depth, |path, metadata| {
             let touched = metadata_modified_ms(metadata);
             (path.extension()? == "jsonl"
                 && file_matches(path.strip_prefix(&source).ok()?)
                 && touched >= interval.start_ms)
                 .then_some(touched)
-        }));
+        });
+        files.extend(discovered);
+        scan.partial |= partial;
     }
     files.sort_unstable_by(|a, b| {
         b.changed_at_ms
             .cmp(&a.changed_at_ms)
             .then_with(|| a.path.cmp(&b.path))
     });
+    scan.partial |= files.len() > MAX_FILES;
     for file in files.into_iter().take(MAX_FILES) {
-        if remaining_bytes == 0 || rows.len() >= MAX_ROWS_PER_SOURCE {
+        if remaining_bytes == 0 || scan.rows.len() >= MAX_ROWS_PER_SOURCE {
+            scan.partial = true;
             break;
         }
-        let room = MAX_ROWS_PER_SOURCE - rows.len();
-        parse(&file.path, &mut remaining_bytes, &mut rows, room);
+        let room = MAX_ROWS_PER_SOURCE - scan.rows.len();
+        scan.partial |= !parse(&file.path, &mut remaining_bytes, &mut scan.rows, room);
     }
-    rows
+    scan
 }
 
 #[derive(Default, Deserialize)]
@@ -160,6 +237,47 @@ struct LegacyRolloutKey {
 }
 
 impl CodexObservation {
+    fn same_turn(&self, other: &Self) -> bool {
+        self.turn.is_some() && self.turn == other.turn
+    }
+
+    fn compatible_context(&self, other: &Self) -> bool {
+        self.turn
+            .as_ref()
+            .zip(other.turn.as_ref())
+            .is_none_or(|(a, b)| a == b)
+            && self
+                .row
+                .model
+                .as_ref()
+                .zip(other.row.model.as_ref())
+                .is_none_or(|(a, b)| a == b)
+    }
+
+    fn matches_exact_checkpoint(&self, checkpoint: &Self) -> bool {
+        self.epoch == checkpoint.epoch
+            && self.total.is_some()
+            && self.total == checkpoint.total
+            && (self.same_turn(checkpoint)
+                || self
+                    .row
+                    .observed_at_ms
+                    .abs_diff(checkpoint.row.observed_at_ms)
+                    <= 5_000)
+            && self.usage.agree_with(checkpoint.usage)
+            && self.compatible_context(checkpoint)
+    }
+
+    fn matches_following_checkpoint(&self, checkpoint: &Self) -> bool {
+        self.same_turn(checkpoint)
+            && self.total.is_some()
+            && checkpoint.total.is_some()
+            && self.usage.input_tokens.is_some()
+            && self.usage.output_tokens.is_some()
+            && self.usage == checkpoint.usage
+            && self.compatible_context(checkpoint)
+    }
+
     fn legacy_key(&self) -> Option<LegacyRolloutKey> {
         if self.explicit {
             return None;
@@ -175,7 +293,7 @@ impl CodexObservation {
 }
 
 impl CodexState {
-    fn consume(&mut self, bytes: &[u8], interval: Interval) {
+    fn consume(&mut self, bytes: &[u8]) {
         let Ok(CodexLine {
             kind,
             timestamp: observed_at,
@@ -218,13 +336,12 @@ impl CodexState {
                         .and_then(identity),
                 );
             }
-            ("event_msg", "token_count") => self.count(payload, &observed_at, interval),
+            ("event_msg", "token_count") => self.count(payload, &observed_at),
             ("token_usage_record", _) => {
                 if let Some(usage) = payload.usage.filter(|usage| usage.is_reported()) {
                     self.record(
                         &payload,
                         &observed_at,
-                        interval,
                         usage,
                         payload.thread_token_usage,
                         true,
@@ -244,7 +361,7 @@ impl CodexState {
         self.model_without_turn = model;
     }
 
-    fn count(&mut self, payload: CodexPayload, observed_at: &str, interval: Interval) {
+    fn count(&mut self, payload: CodexPayload, observed_at: &str) {
         let Some(info) = payload.info.as_ref() else {
             return;
         };
@@ -269,7 +386,7 @@ impl CodexState {
             .filter(|tokens| tokens.has_positive_field())
             .or_else(|| difference.filter(|tokens| tokens.has_positive_field()));
         if let Some(usage) = usage {
-            self.record(&payload, observed_at, interval, usage, total, false);
+            self.record(&payload, observed_at, usage, total, false);
         }
     }
 
@@ -277,13 +394,11 @@ impl CodexState {
         &mut self,
         payload: &CodexPayload,
         observed_at: &str,
-        interval: Interval,
         usage: Tokens,
         total: Option<Tokens>,
         explicit: bool,
     ) {
-        let Some(observed_at_ms) = timestamp(observed_at).filter(|at| interval.contains(*at))
-        else {
+        let Some(observed_at_ms) = timestamp(observed_at) else {
             return;
         };
         let turn = payload
@@ -335,14 +450,43 @@ impl CodexState {
     }
 
     fn into_rows(self) -> Vec<(LocalUsage, Option<LegacyRolloutKey>)> {
-        // Current Codex can write both formats for one exchange. Pair them
-        // only if both identify the same cumulative interval and there is a
-        // unique match in each direction. Equal per-call usage alone proves
-        // nothing because successive invocations can use the same counts.
+        let mut paired = BTreeMap::new();
+        let mut omit = BTreeSet::new();
+        // Match adjacent records first. One stream can reach a total from the
+        // other stream on an unrelated call when their baselines differ.
+        // Modern Codex writes the per-response record before the checkpoint.
+        for exact in [true, false] {
+            for (index, pair) in self.observations.windows(2).enumerate() {
+                let (response_index, checkpoint_index) = match (pair[0].explicit, pair[1].explicit)
+                {
+                    (true, false) => (index, index + 1),
+                    (false, true) if exact => (index + 1, index),
+                    _ => continue,
+                };
+                let response = &self.observations[response_index];
+                let checkpoint = &self.observations[checkpoint_index];
+                if response.row.request_id.is_none()
+                    || paired.contains_key(&response_index)
+                    || omit.contains(&checkpoint_index)
+                {
+                    continue;
+                }
+                let matches = if exact {
+                    response.matches_exact_checkpoint(checkpoint)
+                } else {
+                    response.matches_following_checkpoint(checkpoint)
+                };
+                if matches {
+                    paired.insert(response_index, checkpoint.legacy_key());
+                    omit.insert(checkpoint_index);
+                }
+            }
+        }
+        // Match isolated records by an unambiguous cumulative checkpoint.
         let mut records = BTreeMap::<(u32, Tokens), Vec<usize>>::new();
         for (index, event) in self.observations.iter().enumerate() {
             if let Some(total) = event.total.filter(|_| event.explicit) {
-                if event.row.request_id.is_some() {
+                if event.row.request_id.is_some() && !paired.contains_key(&index) {
                     records.entry((event.epoch, total)).or_default().push(index);
                 }
             }
@@ -352,7 +496,7 @@ impl CodexState {
             .observations
             .iter()
             .enumerate()
-            .filter(|(_, event)| !event.explicit)
+            .filter(|(index, event)| !event.explicit && !omit.contains(index))
         {
             let Some(candidates) = event
                 .total
@@ -364,41 +508,26 @@ impl CodexState {
             if candidates.len() > 32 {
                 continue;
             }
-            let mut candidates = candidates.iter().copied().filter(|&candidate| {
-                let record = &self.observations[candidate];
-                record.row.observed_at_ms.abs_diff(event.row.observed_at_ms) <= 5_000
-                    && record.usage.agree_with(event.usage)
-                    && record
-                        .turn
-                        .as_ref()
-                        .zip(event.turn.as_ref())
-                        .is_none_or(|(a, b)| a == b)
-                    && record
-                        .row
-                        .model
-                        .as_ref()
-                        .zip(event.row.model.as_ref())
-                        .is_none_or(|(a, b)| a == b)
-            });
+            let mut candidates = candidates
+                .iter()
+                .copied()
+                .filter(|&candidate| self.observations[candidate].matches_exact_checkpoint(event));
             if let Some(candidate) = candidates.next() {
                 if candidates.next().is_none() {
                     matched.entry(candidate).or_default().push(index);
                 }
             }
         }
-        let mut paired = BTreeMap::new();
-        let mut omit = Vec::new();
         for (record, counts) in matched {
             if let [count] = counts.as_slice() {
                 paired.insert(record, self.observations[*count].legacy_key());
-                omit.push(*count);
+                omit.insert(*count);
             }
         }
-        omit.sort_unstable();
         self.observations
             .into_iter()
             .enumerate()
-            .filter(|(index, _)| omit.binary_search(index).is_err())
+            .filter(|(index, _)| !omit.contains(index))
             .map(|(index, event)| {
                 let key = paired.remove(&index).unwrap_or_else(|| event.legacy_key());
                 (event.row, key)

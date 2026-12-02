@@ -42,6 +42,12 @@ pub(crate) struct LocalUsage {
     pub(crate) via_gateway: bool,
 }
 
+#[derive(Default)]
+pub(crate) struct LocalUsageReport {
+    pub(crate) rows: Vec<LocalUsage>,
+    pub(crate) codex_history_partial: bool,
+}
+
 #[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
 struct Tokens {
     #[serde(default, deserialize_with = "deserialize_tokens")]
@@ -221,11 +227,11 @@ pub(crate) fn collect_enabled(
     enabled: &[String],
     cutoff_ms: u64,
     until_ms: u64,
-) -> Vec<LocalUsage> {
+) -> LocalUsageReport {
     if enabled.is_empty() {
-        return Vec::new();
+        return LocalUsageReport::default();
     }
-    UsageRoots::from_process().map_or_else(Vec::new, |roots| {
+    UsageRoots::from_process().map_or_else(LocalUsageReport::default, |roots| {
         collect_from(&roots, enabled, cutoff_ms, until_ms)
     })
 }
@@ -247,28 +253,31 @@ fn collect_from(
     enabled: &[String],
     cutoff_ms: u64,
     until_ms: u64,
-) -> Vec<LocalUsage> {
+) -> LocalUsageReport {
     if cutoff_ms >= until_ms {
-        return Vec::new();
+        return LocalUsageReport::default();
     }
     let interval = Interval {
         start_ms: cutoff_ms.max(until_ms.saturating_sub(MAX_LOOKBACK_MS)),
         end_ms: until_ms,
     };
-    let mut values = Vec::new();
+    let mut result = LocalUsageReport::default();
     if enabled.iter().any(|agent| agent == "codex") {
-        values.extend(jsonl::codex(&roots.codex, interval));
+        let scan = jsonl::codex(&roots.codex, interval);
+        result.codex_history_partial = scan.partial;
+        result.rows = scan.rows;
     }
     if enabled.iter().any(|agent| agent == "claude-code") {
-        values.extend(jsonl::claude(&roots.claude, interval));
+        result.rows.extend(jsonl::claude(&roots.claude, interval));
     }
     if enabled.iter().any(|agent| agent == "grok-build") {
-        values.extend(grok::collect(&roots.grok, interval));
+        result.rows.extend(grok::collect(&roots.grok, interval));
     }
     if enabled.iter().any(|agent| agent == "antigravity") {
-        values.extend(antigravity::collect(roots, interval));
+        result.rows.extend(antigravity::collect(roots, interval));
     }
-    collapse_native_replays(values)
+    result.rows = collapse_native_replays(result.rows);
+    result
 }
 
 fn collapse_native_replays(rows: Vec<LocalUsage>) -> Vec<LocalUsage> {
@@ -333,11 +342,20 @@ struct UsageFile {
 fn discover_files(
     dir: &Path,
     max_depth: usize,
-    mut relevant: impl FnMut(&Path, &fs::Metadata) -> Option<u64>,
+    relevant: impl FnMut(&Path, &fs::Metadata) -> Option<u64>,
 ) -> Vec<UsageFile> {
+    discover_files_bounded(dir, max_depth, relevant).0
+}
+
+fn discover_files_bounded(
+    dir: &Path,
+    max_depth: usize,
+    mut relevant: impl FnMut(&Path, &fs::Metadata) -> Option<u64>,
+) -> (Vec<UsageFile>, bool) {
     let mut directories = vec![(dir.to_path_buf(), 0usize)];
     let mut files = Vec::new();
     let mut visited = 0;
+    let mut partial = false;
     'scan: while let Some((folder, depth)) = directories.pop() {
         if !source_directory(&folder) {
             continue;
@@ -347,6 +365,7 @@ fn discover_files(
         };
         for item in entries {
             if visited == MAX_ENTRIES {
+                partial = true;
                 break 'scan;
             }
             visited += 1;
@@ -377,23 +396,37 @@ fn discover_files(
             .cmp(&a.changed_at_ms)
             .then_with(|| a.path.cmp(&b.path))
     });
+    partial |= files.len() > MAX_FILES;
     files.truncate(MAX_FILES);
-    files
+    (files, partial)
 }
 
-fn read_log_lines(path: &Path, remaining_bytes: &mut u64, mut handle: impl FnMut(&[u8]) -> bool) {
+fn read_log_lines(path: &Path, remaining_bytes: &mut u64, handle: impl FnMut(&[u8]) -> bool) {
+    read_log_lines_bounded(path, remaining_bytes, MAX_SCAN_FILE_BYTES, handle);
+}
+
+fn read_log_lines_bounded(
+    path: &Path,
+    remaining_bytes: &mut u64,
+    max_file_bytes: u64,
+    mut handle: impl FnMut(&[u8]) -> bool,
+) -> bool {
     let Ok(file) = open_log_file(path) else {
-        return;
+        return false;
     };
-    let limit = (*remaining_bytes).min(MAX_SCAN_FILE_BYTES);
-    let mut input = BufReader::new(file.take(limit));
+    let Ok(metadata) = file.metadata() else {
+        return false;
+    };
+    let starting_budget = *remaining_bytes;
+    let limit = starting_budget.min(max_file_bytes).min(metadata.len());
+    let mut input = BufReader::with_capacity(128 * 1024, file.take(limit));
     let mut line = Vec::new();
     let mut oversized = false;
     while let Ok(buffer) = input.fill_buf() {
         if buffer.is_empty() {
-            break;
+            return starting_budget - *remaining_bytes == metadata.len();
         }
-        let end = buffer.iter().position(|byte| *byte == b'\n');
+        let end = memchr::memchr(b'\n', buffer);
         let consumed = end.map_or(buffer.len(), |position| position + 1);
         if line.len().saturating_add(consumed) > MAX_LINE_BYTES {
             oversized = true;
@@ -405,12 +438,13 @@ fn read_log_lines(path: &Path, remaining_bytes: &mut u64, mut handle: impl FnMut
         *remaining_bytes = remaining_bytes.saturating_sub(consumed as u64);
         if end.is_some() {
             if !oversized && !handle(&line) {
-                break;
+                return false;
             }
             oversized = false;
             line.clear();
         }
     }
+    false
 }
 
 fn open_log_file(path: &Path) -> std::io::Result<fs::File> {

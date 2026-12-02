@@ -280,6 +280,7 @@ export default function Stats({ onBack, embedded = false, onOpenManagement, prov
   const [models, setModels] = useState<string[]>([]);
   const [modelAgents, setModelAgents] = useState<Record<string, string[]>>({});
   const [agentTrend, setAgentTrend] = useState<[number, string, number][]>([]);
+  const [codexHistoryPartial, setCodexHistoryPartial] = useState(false);
   const [err, setErr] = useState("");
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
@@ -372,6 +373,7 @@ export default function Stats({ onBack, embedded = false, onOpenManagement, prov
         setModels(next.models);
         setModelAgents(next.model_agents ?? {});
         setAgentTrend(next.trend_agents ?? []);
+        setCodexHistoryPartial(next.codex_history_partial === true);
         if (upstreamFilter && !next.upstreams.includes(upstreamFilter)) {
           setUpstreamFilter("");
           setModelFilter("");
@@ -680,6 +682,14 @@ export default function Stats({ onBack, embedded = false, onOpenManagement, prov
       </div>}
 
       {err && <div className="banner err usage-error">{err}</div>}
+      {codexHistoryPartial && source !== "gateway" && (
+        <div className="banner warn" role="status">{copy(
+          "Some Codex logs could not be read. Displayed usage and cost may be low.",
+          "Codex 本地日志未读完，当前用量和费用可能偏低。",
+          "Codex 本機日誌未讀完，目前用量和費用可能偏低。",
+          "一部の Codex ログを読み込めなかったため、使用量と費用が少なく表示される場合があります。",
+        )}</div>
+      )}
 
       {loading ? (
         <div className="usage-loading" aria-label={copy("Loading usage", "正在加载用量", "正在載入用量", "使用状況を読み込み中")}>
@@ -689,7 +699,9 @@ export default function Stats({ onBack, embedded = false, onOpenManagement, prov
         <div className="usage-empty panel">
           <span aria-hidden="true">⌁</span>
           <h2>{embedded
-            ? copy("No usage in this selection", "当前范围没有用量", "目前範圍沒有用量", "選択した範囲に使用量がありません")
+            ? codexHistoryPartial
+              ? copy("No usage read in this selection", "当前范围暂未读到用量", "目前範圍暫未讀到用量", "選択した範囲の使用量をまだ読み込めていません")
+              : copy("No usage in this selection", "当前范围没有用量", "目前範圍沒有用量", "選択した範囲に使用量がありません")
             : copy("No local usage records yet", "还没有本地用量记录", "還沒有本地用量記錄", "まだローカルの使用状況記録がありません")}</h2>
           {!embedded && <p>{copy(
             "Enable Local metrics in Settings, start the proxy, and complete a model request to create usage statistics.",

@@ -75,7 +75,7 @@ fn codex_matches_dual_written_counts_and_keeps_distinct_calls() {
             ),
         ],
     );
-    let result = collect_from(&roots, &["codex".into()], START, END);
+    let result = collect_from(&roots, &["codex".into()], START, END).rows;
     assert_eq!(result.len(), 4);
     assert_eq!(result[0].request_id.as_deref(), Some("resp_123"));
     assert_eq!(result[0].model.as_deref(), Some("gpt-fixture"));
@@ -84,6 +84,119 @@ fn codex_matches_dual_written_counts_and_keeps_distinct_calls() {
     assert_eq!(result[3].model, None);
     assert_eq!(result[3].output_tokens, None);
     assert!(!result.iter().any(|usage| usage.via_gateway));
+}
+
+#[test]
+fn codex_large_rollouts_keep_new_responses_and_older_files() {
+    use std::io::{Seek, SeekFrom, Write};
+
+    let (_temp, roots) = fixture("codex-large");
+    for (name, offset, at) in [
+        ("old", 0, "2026-06-01T00:00:01Z"),
+        ("large-a", 130 * 1024 * 1024, "2026-06-01T00:00:02Z"),
+        ("large-b", 130 * 1024 * 1024, "2026-06-01T00:00:03Z"),
+    ] {
+        let path = roots
+            .codex
+            .join(format!("archived_sessions/rollout-{name}.jsonl"));
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let mut file = fs::File::create(path).unwrap();
+        if offset > 0 {
+            file.seek(SeekFrom::Start(offset)).unwrap();
+            file.write_all(b"\n").unwrap();
+        }
+        writeln!(
+            file,
+            "{}",
+            json!({
+                "timestamp": at, "type": "token_usage_record",
+                "payload": {"response_id": name, "model": "gpt-fixture",
+                  "usage": {"input_tokens": 10, "output_tokens": 2}},
+            })
+        )
+        .unwrap();
+        file.set_modified(UNIX_EPOCH + std::time::Duration::from_millis(timestamp(at).unwrap()))
+            .unwrap();
+    }
+    let report = collect_from(&roots, &["codex".into()], START, END);
+    assert!(!report.codex_history_partial);
+    assert_eq!(
+        report
+            .rows
+            .iter()
+            .filter_map(|row| row.request_id.as_deref())
+            .collect::<Vec<_>>(),
+        ["old", "large-a", "large-b"]
+    );
+
+    fs::OpenOptions::new()
+        .write(true)
+        .open(roots.codex.join("archived_sessions/rollout-old.jsonl"))
+        .unwrap()
+        .set_len(513 * 1024 * 1024)
+        .unwrap();
+    let partial = collect_from(&roots, &["codex".into()], START, END);
+    assert!(partial.codex_history_partial);
+    assert_eq!(partial.rows.len(), 3);
+}
+
+#[test]
+fn codex_pairs_delayed_checkpoints_before_the_daily_cutoff() {
+    let (_temp, roots) = fixture("codex-midnight");
+    let path = roots.codex.join("archived_sessions/rollout-dual.jsonl");
+    let direct = |at, request_id, total| {
+        json!({
+            "timestamp": at, "type": "token_usage_record",
+            "payload": {"turn_id": "turn", "response_id": request_id,
+                "usage": {"input_tokens": 10, "output_tokens": 2, "cached_input_tokens": 8},
+                "thread_token_usage": {"input_tokens": total, "output_tokens": 4}},
+        })
+    };
+    let count = |at, total, input| {
+        json!({
+            "timestamp": at, "type": "event_msg",
+            "payload": {"type": "token_count", "info": {
+                "last_token_usage": {"input_tokens": input, "output_tokens": 2, "cached_input_tokens": 8},
+                "total_token_usage": {"input_tokens": total, "output_tokens": 4}
+            }},
+        })
+    };
+    usage_lines(
+        &path,
+        &[
+            json!({"timestamp": "2026-06-01T23:57:00Z", "type": "turn_context",
+            "payload": {"turn_id": "turn", "model": "gpt-fixture"}}),
+            direct("2026-06-01T23:58:00Z", "first", 70),
+            count("2026-06-01T23:58:50Z", 60, 10),
+            direct("2026-06-01T23:59:50Z", "second", 80),
+            count("2026-06-02T00:00:30Z", 70, 10),
+            count("2026-06-02T00:00:35Z", 81, 11),
+        ],
+    );
+    fs::File::open(path)
+        .unwrap()
+        .set_modified(UNIX_EPOCH + std::time::Duration::from_millis(END + 35_000))
+        .unwrap();
+
+    let today = collect_from(&roots, &["codex".into()], END, END + 86_400_000).rows;
+    assert_eq!(
+        today.iter().map(|row| row.input_tokens).collect::<Vec<_>>(),
+        [Some(11)]
+    );
+    let both = collect_from(&roots, &["codex".into()], START, END + 86_400_000).rows;
+    assert_eq!(
+        both.iter()
+            .filter_map(|row| row.request_id.as_deref())
+            .collect::<Vec<_>>(),
+        ["first", "second"]
+    );
+    assert_eq!(
+        both.iter().map(|row| row.input_tokens).collect::<Vec<_>>(),
+        [Some(10), Some(10), Some(11)]
+    );
+    assert!(both
+        .iter()
+        .all(|row| row.model.as_deref() == Some("gpt-fixture")));
 }
 
 #[test]
@@ -102,7 +215,7 @@ fn codex_marks_only_the_configured_token_station_provider() {
             ],
         );
     }
-    let result = collect_from(&roots, &["codex".into()], START, END);
+    let result = collect_from(&roots, &["codex".into()], START, END).rows;
     assert_eq!(result.len(), 3);
     assert_eq!(
         result
@@ -138,7 +251,7 @@ fn codex_merges_copied_legacy_events_across_archived_and_active_rollouts() {
     );
     usage_lines(&active, &copied);
 
-    let result = collect_from(&roots, &["codex".into()], START, END);
+    let result = collect_from(&roots, &["codex".into()], START, END).rows;
     assert_eq!(result.len(), 1);
     assert_eq!(result[0].request_id.as_deref(), Some("resp_pair"));
     assert_eq!(result[0].output_tokens, Some(8));
@@ -162,8 +275,8 @@ fn claude_stream_replays_use_native_identity_and_inclusive_input() {
     let latest = block("2026-06-01T00:00:03Z", "req_123", 9);
     let distinct = block("2026-06-01T00:00:04Z", "req_456", 9);
     usage_lines(&path, &[older, initial.clone(), latest, initial, distinct]);
-    assert!(collect_from(&roots, &[], START, END).is_empty());
-    let result = collect_from(&roots, &["claude-code".into()], START, END);
+    assert!(collect_from(&roots, &[], START, END).rows.is_empty());
+    let result = collect_from(&roots, &["claude-code".into()], START, END).rows;
     assert_eq!(result.len(), 2);
     assert_eq!(result[0].request_id.as_deref(), Some("req_123"));
     assert_eq!(result[0].input_tokens, Some(70));
@@ -222,8 +335,10 @@ fn grok_keeps_each_model_in_native_turns_and_does_not_guess_an_unknown_model() {
             turn("other", 4_000, json!({"inputTokens": 1, "outputTokens": 1})),
         ],
     );
-    assert!(collect_from(&roots, &["codex".into()], START, END).is_empty());
-    let result = collect_from(&roots, &["grok-build".into()], START, END);
+    assert!(collect_from(&roots, &["codex".into()], START, END)
+        .rows
+        .is_empty());
+    let result = collect_from(&roots, &["grok-build".into()], START, END).rows;
     assert_eq!(result.len(), 5);
     assert_eq!(result[0].model.as_deref(), Some("grok-fixture"));
     assert_eq!(result[0].input_tokens, Some(75));
@@ -256,7 +371,7 @@ fn grok_skips_inherited_turns_older_than_the_fork() {
         "params": {"update": {"sessionUpdate":"turn_completed", "usage":{"outputTokens":9}}}})
     };
     usage_lines(&session.join("updates.jsonl"), &[turn(1), turn(3)]);
-    let result = collect_from(&roots, &["grok-build".into()], START, END);
+    let result = collect_from(&roots, &["grok-build".into()], START, END).rows;
     assert_eq!(result.len(), 1);
     assert!(result[0].model.is_none());
     assert_eq!(result[0].observed_at_ms, START + 3_000);
@@ -332,7 +447,7 @@ fn antigravity_reads_sqlite_model_and_counts_one_call_per_step() {
             json!({"step_index": 3, "source": "USER_EXPLICIT", "created_at": "2026-06-01T00:00:03Z", "input_tokens": 100}),
         ],
     );
-    let result = collect_from(&roots, &["antigravity".into()], START, END);
+    let result = collect_from(&roots, &["antigravity".into()], START, END).rows;
     assert_eq!(result.len(), 2);
     assert_eq!(result[0].model.as_deref(), Some("gemini-fixture"));
     assert_eq!(result[0].request_id.as_deref(), Some("resp_123"));
@@ -372,7 +487,7 @@ fn oversized_and_incomplete_lines_are_ignored_without_skipping_valid_rows() {
     log.set_modified(UNIX_EPOCH + std::time::Duration::from_millis(START + 1_000))
         .unwrap();
     drop(log);
-    let result = collect_from(&roots, &["claude-code".into()], START, END);
+    let result = collect_from(&roots, &["claude-code".into()], START, END).rows;
     assert_eq!(result.len(), 1);
     assert_eq!(result[0].output_tokens, Some(7));
 }
@@ -398,5 +513,7 @@ fn symlinked_log_files_and_search_roots_are_not_read() {
         roots.codex.join("archived_sessions"),
     )
     .unwrap();
-    assert!(collect_from(&roots, &["codex".into()], START, END).is_empty());
+    assert!(collect_from(&roots, &["codex".into()], START, END)
+        .rows
+        .is_empty());
 }

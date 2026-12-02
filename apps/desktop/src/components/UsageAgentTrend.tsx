@@ -84,7 +84,7 @@ export default function UsageAgentTrend({
         {selected && <>
           <strong>{detailed.format(selected.timestamp)}</strong>
           {selected.values.map((value, index) => value > 0 &&
-            <span key={agents[index]}>{agentName(agents[index])} {compact.format(value)}</span>)}
+            <span key={agents[index]}>{agentName(agents[index])} {exact.format(value)} Token</span>)}
         </>}
       </div>
     </div>

@@ -104,6 +104,26 @@ it("shows reference cost by model and leaves missing prices outside the total", 
   expect(onOpenManagement).toHaveBeenCalledOnce();
 });
 
+it("reports an incomplete Codex scan and shows the selected day's exact token count", async () => {
+  const day = new Date();
+  day.setHours(0, 0, 0, 0);
+  const grouped = { by: "model", total: aggregate, groups: [], empty: false };
+  vi.mocked(getUsageDashboard).mockResolvedValue({
+    usage: grouped, trend: { ...grouped, by: "hour" }, upstreams: [], models: [],
+    trend_agents: [[day.getTime(), "codex", 27_905_145]],
+    codex_history_partial: true,
+  });
+  vi.mocked(getLocalUsageSources).mockResolvedValue(["codex"]);
+  vi.mocked(getPlanQuotas).mockResolvedValue({ accounts: [], grok_plan_linked: false });
+  vi.mocked(getAgentBudgets).mockResolvedValue([]);
+  vi.mocked(listAgentRegistry).mockResolvedValue([]);
+  render(<UsageWorkspace onOpenManagement={vi.fn()} />);
+
+  expect(await screen.findByText("Codex 本地日志未读完，当前用量和费用可能偏低。")).toBeVisible();
+  fireEvent.focus(screen.getByRole("button", { name: /27,905,145 Token/ }));
+  expect(screen.getByText("Codex 27,905,145 Token")).toBeVisible();
+});
+
 it("requests a calendar week and keeps local usage off until the selected client is enabled", async () => {
   const blank = { by: "model", total: aggregate, groups: [], empty: true };
   vi.mocked(getUsageDashboard).mockReset().mockResolvedValue({ usage: blank, trend: blank, upstreams: [], models: [] });

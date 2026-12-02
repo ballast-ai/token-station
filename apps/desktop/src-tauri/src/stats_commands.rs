@@ -269,6 +269,8 @@ pub(crate) struct UsageDashboardView {
     models: Vec<String>,
     model_agents: BTreeMap<String, Vec<String>>,
     trend_agents: Vec<(u64, String, u64)>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    codex_history_partial: bool,
 }
 
 #[tauri::command]
@@ -305,31 +307,39 @@ fn usage_dashboard(
         "today" | "24h" => stats::GroupBy::Hour,
         _ => stats::GroupBy::Day,
     };
-    let local: Vec<_> = if request.source == stats::UsageSource::Gateway {
-        Vec::new()
+    let local_report = if request.source == stats::UsageSource::Gateway {
+        local_usage::LocalUsageReport::default()
     } else {
         let enabled = local_usage_preferences(data_dir).unwrap_or_default();
         let scan_cutoff = cutoff_ms
             .unwrap_or(0)
             .max(stats::cutoff_from_since("calendar-30d", now_ms)?.unwrap_or(0));
         local_usage::collect_enabled(&enabled, scan_cutoff, until_ms)
-            .into_iter()
-            .map(|row| stats::LocalUsageRow {
-                agent_id: row.agent_id.to_owned(),
-                model: row.model,
-                observed_at_ms: row.observed_at_ms,
-                request_id: row.request_id,
-                via_gateway: row.via_gateway,
-                input_tokens: row.input_tokens,
-                output_tokens: row.output_tokens,
-                cache_read_tokens: row.cache_read_tokens,
-                cache_write_tokens: row.cache_write_tokens,
-                cache_write_5m_tokens: row.cache_write_5m_tokens,
-                cache_write_1h_tokens: row.cache_write_1h_tokens,
-                reasoning_tokens: row.reasoning_tokens,
-            })
-            .collect()
     };
+    let codex_history_partial = local_report.codex_history_partial
+        && request
+            .agent_id
+            .as_deref()
+            .is_none_or(|agent| agent == "codex")
+        && request.upstream.is_none();
+    let local: Vec<_> = local_report
+        .rows
+        .into_iter()
+        .map(|row| stats::LocalUsageRow {
+            agent_id: row.agent_id.to_owned(),
+            model: row.model,
+            observed_at_ms: row.observed_at_ms,
+            request_id: row.request_id,
+            via_gateway: row.via_gateway,
+            input_tokens: row.input_tokens,
+            output_tokens: row.output_tokens,
+            cache_read_tokens: row.cache_read_tokens,
+            cache_write_tokens: row.cache_write_tokens,
+            cache_write_5m_tokens: row.cache_write_5m_tokens,
+            cache_write_1h_tokens: row.cache_write_1h_tokens,
+            reasoning_tokens: row.reasoning_tokens,
+        })
+        .collect();
     let local_prices = pricing_catalog::local_reference_prices(
         data_dir,
         pricing,
@@ -372,6 +382,7 @@ fn usage_dashboard(
         models: report.models,
         model_agents: report.model_agents,
         trend_agents: report.trend_agents,
+        codex_history_partial,
     })
 }
 

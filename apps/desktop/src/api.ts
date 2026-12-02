@@ -861,6 +861,7 @@ export interface UsageDashboardView {
   models: string[];
   model_agents?: Record<string, string[]>;
   trend_agents?: [number, string, number][];
+  codex_history_partial?: boolean;
 }
 
 export interface PlanQuotaWindow {
