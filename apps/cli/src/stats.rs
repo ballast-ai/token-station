@@ -276,17 +276,33 @@ pub enum UsageSource {
 }
 
 /// USD reference rates for native session observations.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct LocalTokenRates {
+    pub price: crate::pricing::ModelPrice,
+    /// A missing public cache-read rate is different from a listed rate of zero.
+    pub missing_cache_read_rate: bool,
+}
+
+impl From<crate::pricing::ModelPrice> for LocalTokenRates {
+    fn from(price: crate::pricing::ModelPrice) -> Self {
+        Self {
+            price,
+            missing_cache_read_rate: false,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct LocalModelPrice {
-    pub base: crate::pricing::ModelPrice,
+    pub base: LocalTokenRates,
     /// Each threshold applies to the full request when inclusive input exceeds it.
-    pub context_tiers: BTreeMap<u64, crate::pricing::ModelPrice>,
+    pub context_tiers: BTreeMap<u64, LocalTokenRates>,
 }
 
 impl From<crate::pricing::ModelPrice> for LocalModelPrice {
     fn from(base: crate::pricing::ModelPrice) -> Self {
         Self {
-            base,
+            base: base.into(),
             context_tiers: BTreeMap::new(),
         }
     }
@@ -294,12 +310,16 @@ impl From<crate::pricing::ModelPrice> for LocalModelPrice {
 
 impl LocalModelPrice {
     #[must_use]
-    pub fn cost_micros(&self, usage: &token_station_protocol::Usage) -> i64 {
-        self.context_tiers
+    pub fn cost_micros(&self, usage: &token_station_protocol::Usage) -> Option<i64> {
+        let rates = self
+            .context_tiers
             .range(..usage.input_tokens)
             .next_back()
-            .map_or(&self.base, |(_, price)| price)
-            .cost_micros(usage)
+            .map_or(&self.base, |(_, price)| price);
+        if rates.missing_cache_read_rate && usage.cache_read_tokens > 0 {
+            return None;
+        }
+        Some(rates.price.cost_micros(usage))
     }
 }
 
@@ -529,7 +549,7 @@ fn map_local_rows(
                 .model
                 .as_deref()
                 .and_then(|model| prices.get(model))
-                .and_then(|price| row.complete_usage().map(|usage| price.cost_micros(&usage)));
+                .and_then(|price| price.cost_micros(&row.complete_usage()?));
             Ok(row)
         })
         .collect()
@@ -1639,13 +1659,14 @@ mod tests {
             (
                 "priced".to_owned(),
                 super::LocalModelPrice {
-                    base,
+                    base: base.into(),
                     context_tiers: BTreeMap::from([(
                         300_000,
                         crate::pricing::ModelPrice {
                             input_per_mtok: 3_000_000,
                             ..base
-                        },
+                        }
+                        .into(),
                     )]),
                 },
             ),
