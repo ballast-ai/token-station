@@ -803,6 +803,7 @@ export interface SnapshotView {
 }
 
 export interface AggView {
+  local_session_requests?: number;
   usage_expected_requests?: number;
   failed_without_usage_requests?: number;
   unpriced_failed_without_usage_requests?: number;
@@ -839,6 +840,54 @@ export interface StatsView {
   groups: [string, AggView][];
   by: string | null;
   empty: boolean;
+}
+
+export type NativeUsageAgent = "codex" | "claude-code" | "grok-build" | "antigravity";
+export type UsageSource = "combined" | "gateway" | "local";
+
+export interface UsageDashboardQuery {
+  since: string;
+  group_by: string;
+  source: UsageSource;
+  agent_id: string | null;
+  upstream: string | null;
+  model: string | null;
+}
+
+export interface UsageDashboardView {
+  usage: StatsView;
+  trend: StatsView;
+  report_as_of_ms?: number;
+  upstreams: string[];
+  models: string[];
+  model_agents?: Record<string, string[]>;
+  trend_agents?: [number, string, number][];
+  trend_models?: [number, string, number][];
+  codex_history_partial?: boolean;
+  claude_history_partial?: boolean;
+  antigravity_history_partial?: boolean;
+  claude_legacy_correlation_partial?: boolean;
+}
+
+export interface PlanQuotaWindow {
+  label: string;
+  remaining_percent: number | null;
+  reset_at_ms: number | null;
+}
+
+export interface PlanQuotaAccount {
+  id: string;
+  label: string;
+  provider: string;
+  status: "available" | "stale" | "unavailable";
+  checked_at_ms: number | null;
+  windows: PlanQuotaWindow[];
+  usage_url: string | null;
+}
+
+export interface PlanQuotaReport {
+  accounts: PlanQuotaAccount[];
+  grok_plan_linked: boolean | null;
 }
 
 export type BudgetUsageLevel = "healthy" | "approaching" | "exceeded" | "unknown";
@@ -1565,6 +1614,33 @@ export const getStats = (
       model,
     }),
   );
+
+export async function getUsageDashboard(request: UsageDashboardQuery): Promise<UsageDashboardView> {
+  if (IN_TAURI) return invoke<UsageDashboardView>("get_usage_dashboard", { request });
+  const { since, group_by, agent_id, upstream, model } = request;
+  const timeGroup = since === "today" || since === "24h" ? "hour" : "day";
+  const [usage, trend, providers, models] = await Promise.all([
+    getStats(since, group_by, agent_id, null, upstream, model),
+    getStats(since, timeGroup, agent_id, null, upstream, model),
+    getStats(since, "upstream", agent_id),
+    getStats(since, "model", agent_id, null, upstream),
+  ]);
+  const names = ({ groups }: StatsView) => groups.map(([name]) => name).filter((name) => name !== "(unrouted)");
+  return { usage, trend, upstreams: names(providers), models: names(models) };
+}
+
+export const getLocalUsageSources = () => IN_TAURI
+  ? invoke<NativeUsageAgent[]>("get_local_usage_sources")
+  : Promise.resolve(null);
+
+export const setLocalUsageSource = (agentId: NativeUsageAgent, enabled: boolean) =>
+  invoke<NativeUsageAgent[]>("set_local_usage_source", { agentId, enabled });
+
+export const getPlanQuotas = (refresh: boolean) => IN_TAURI
+  ? invoke<PlanQuotaReport>("get_plan_quotas", { refresh })
+  : Promise.resolve({ accounts: [], grok_plan_linked: null });
+
+export const setGrokPlanLinked = (linked: boolean) => invoke<void>("set_grok_plan_linked", { linked });
 
 export const getRecentReceipts = (limit = 5) => {
   const bounded = Math.min(5, Math.max(1, limit));

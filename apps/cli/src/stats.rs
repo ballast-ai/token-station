@@ -6,7 +6,7 @@
 //! rather than in SQL: the row counts are personal-use sized, and a percentile
 //! computed in one visible place is a percentile a test can pin down.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::path::Path;
 
@@ -67,6 +67,8 @@ pub struct StatsFilter<'a> {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Aggregate {
     pub requests: u64,
+    /// Native session entries have no gateway status, latency, or receipt cost.
+    pub local_session_requests: u64,
     /// Failed exchanges: an error code was recorded *or* the caller saw >= 400.
     /// Both terms matter — a mid-stream failure keeps its committed 200.
     pub errors: u64,
@@ -140,7 +142,7 @@ pub fn parse_since(spec: &str) -> Result<Option<u64>, String> {
     Ok(Some(hours.saturating_mul(60 * 60 * 1000)))
 }
 
-/// Resolve a relative window into an absolute inclusive cutoff.
+/// Resolve a relative window or dashboard calendar range into an inclusive cutoff.
 ///
 /// Keeping this conversion beside [`parse_since`] prevents UI/admin callers
 /// from accidentally treating a duration such as `86_400_000` as a Unix
@@ -151,7 +153,24 @@ pub fn parse_since(spec: &str) -> Result<Option<u64>, String> {
 /// Returns the same validation error as [`parse_since`] when `spec` is not
 /// `all`, `<N>h`, or `<N>d`.
 pub fn cutoff_from_since(spec: &str, now_ms: u64) -> Result<Option<u64>, String> {
-    parse_since(spec).map(|window| window.map(|duration| now_ms.saturating_sub(duration)))
+    let offset = match spec {
+        "today" => "0 days",
+        "calendar-7d" => "-6 days",
+        "calendar-30d" => "-29 days",
+        _ => {
+            return parse_since(spec)
+                .map(|window| window.map(|duration| now_ms.saturating_sub(duration)));
+        }
+    };
+    let connection = Connection::open_in_memory().map_err(|error| error.to_string())?;
+    connection
+        .query_row(
+            "SELECT max(0, unixepoch(date(?1 / 1000, 'unixepoch', 'localtime', ?2), 'utc') * 1000)",
+            rusqlite::params![i64::try_from(now_ms).unwrap_or(i64::MAX), offset],
+            |row| row.get::<_, i64>(0),
+        )
+        .map(|timestamp| Some(timestamp.cast_unsigned()))
+        .map_err(|error| format!("calendar cutoff: {error}"))
 }
 
 /// Aggregates the store at `db_path`, keeping rows with
@@ -208,13 +227,16 @@ pub fn collect_filtered(
     }
     let connection = open_stats_connection(db_path)?;
     let rows = select_rows(&connection, start_ms, end_ms, filter)?;
+    Ok(report_for_rows(&rows.iter().collect::<Vec<_>>(), group_by))
+}
 
-    let total = aggregate(rows.iter());
+fn report_for_rows(rows: &[&Row], group_by: Option<GroupBy>) -> Report {
+    let total = aggregate(rows.iter().copied());
     let groups = match group_by {
         None => Vec::new(),
         Some(by) => {
             let mut buckets: BTreeMap<String, Vec<&Row>> = BTreeMap::new();
-            for row in &rows {
+            for row in rows {
                 buckets.entry(row.key(by)).or_default().push(row);
             }
             buckets
@@ -224,7 +246,499 @@ pub fn collect_filtered(
         }
     };
 
-    Ok(Report { total, groups })
+    Report { total, groups }
+}
+
+/// Token observations from an explicitly enabled native session source.
+#[derive(Debug, Default)]
+pub struct LocalUsageRow {
+    pub agent_id: String,
+    pub model: Option<String>,
+    pub observed_at_ms: u64,
+    pub request_id: Option<String>,
+    /// The message ID Claude Code received on the wire, independent of its request ID.
+    pub client_message_id: Option<String>,
+    pub via_gateway: bool,
+    pub input_tokens: Option<u64>,
+    pub output_tokens: Option<u64>,
+    pub cache_read_tokens: Option<u64>,
+    pub cache_write_tokens: Option<u64>,
+    pub cache_write_5m_tokens: Option<u64>,
+    pub cache_write_1h_tokens: Option<u64>,
+    pub reasoning_tokens: Option<u64>,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UsageSource {
+    #[default]
+    Combined,
+    Gateway,
+    Local,
+}
+
+/// USD reference rates for native session observations.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct LocalTokenRates {
+    pub price: crate::pricing::ModelPrice,
+    /// A missing public cache-read rate is different from a listed rate of zero.
+    pub missing_cache_read_rate: bool,
+}
+
+impl From<crate::pricing::ModelPrice> for LocalTokenRates {
+    fn from(price: crate::pricing::ModelPrice) -> Self {
+        Self {
+            price,
+            missing_cache_read_rate: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct LocalModelPrice {
+    pub base: LocalTokenRates,
+    /// Each threshold applies to the full request when inclusive input exceeds it.
+    pub context_tiers: BTreeMap<u64, LocalTokenRates>,
+}
+
+impl From<crate::pricing::ModelPrice> for LocalModelPrice {
+    fn from(base: crate::pricing::ModelPrice) -> Self {
+        Self {
+            base: base.into(),
+            context_tiers: BTreeMap::new(),
+        }
+    }
+}
+
+impl LocalModelPrice {
+    #[must_use]
+    pub fn cost_micros(&self, usage: &token_station_protocol::Usage) -> Option<i64> {
+        let rates = self
+            .context_tiers
+            .range(..usage.input_tokens)
+            .next_back()
+            .map_or(&self.base, |(_, price)| price);
+        if rates.missing_cache_read_rate && usage.cache_read_tokens > 0 {
+            return None;
+        }
+        Some(rates.price.cost_micros(usage))
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct DashboardQuery<'a> {
+    pub cutoff_ms: Option<u64>,
+    pub until_ms: u64,
+    pub group_by: GroupBy,
+    pub trend_by: GroupBy,
+    pub source: UsageSource,
+    pub filter: StatsFilter<'a>,
+    /// Reference rates for native session rows, keyed by exact model ID.
+    pub local_prices: &'a BTreeMap<String, LocalModelPrice>,
+}
+
+pub struct DashboardReport {
+    pub usage: Report,
+    pub trend: Report,
+    pub providers: Vec<String>,
+    pub models: Vec<String>,
+    pub model_agents: BTreeMap<String, Vec<String>>,
+    pub trend_agents: Vec<(u64, String, u64)>,
+    pub trend_models: Vec<(u64, String, u64)>,
+    pub claude_legacy_correlation_partial: bool,
+}
+
+/// Combines one bounded receipt snapshot with read-only native observations.
+/// Native rows never enter the gateway store or budget accounting.
+///
+/// # Errors
+/// Returns an error on a corrupt receipt store or if the combined scan exceeds its row limit.
+pub fn collect_dashboard(
+    db_path: &Path,
+    query: DashboardQuery<'_>,
+    mut local: Vec<LocalUsageRow>,
+) -> Result<DashboardReport, String> {
+    let start_ms = query.cutoff_ms.unwrap_or(0);
+    if query.source == UsageSource::Gateway || query.filter.upstream.is_some() {
+        local.clear();
+    } else if let Some(agent) = query.filter.agent_id {
+        local.retain(|row| row.agent_id == agent);
+    }
+    let needs_gateway = query.source != UsageSource::Local;
+    let needs_identity = local
+        .iter()
+        .any(|row| !row.via_gateway && (row.agent_id == "claude-code" || row.request_id.is_some()));
+    let connection = (db_path.exists() && (needs_gateway || needs_identity))
+        .then(|| open_stats_connection(db_path))
+        .transpose()?;
+    let snapshot = connection
+        .as_ref()
+        .map(Connection::unchecked_transaction)
+        .transpose()
+        .map_err(metrics_query_error)?;
+    let connection = snapshot.as_deref();
+    let mut partial = false;
+    if let Some(db) = connection.filter(|_| needs_identity) {
+        partial = correlate_native_usage(db, query, &mut local)?;
+    }
+    let (gateway, providers, models) = if let Some(db) = connection.filter(|_| needs_gateway) {
+        let rows = select_rows(db, query.cutoff_ms, Some(query.until_ms), query.filter)?;
+        let providers = dashboard_facet(db, query, "upstream", None)?;
+        let models = dashboard_facet(db, query, "model", query.filter.upstream)?;
+        (rows, providers, models)
+    } else {
+        (Vec::new(), BTreeSet::new(), BTreeSet::new())
+    };
+    let local_rows = map_local_rows(local, start_ms, query.until_ms, query.local_prices)?;
+    let rows = gateway.iter().chain(&local_rows).collect();
+    summarize_dashboard(rows, query, providers, models, partial)
+}
+
+fn dashboard_facet(
+    connection: &Connection,
+    query: DashboardQuery<'_>,
+    column: &'static str,
+    upstream: Option<&str>,
+) -> Result<BTreeSet<String>, String> {
+    // The column is selected by the two internal facet calls, never from input.
+    let mut statement = connection
+        .prepare(&format!(
+            "SELECT DISTINCT {column} FROM requests
+         WHERE started_at_ms >= ?1 AND started_at_ms < ?2
+           AND (?3 IS NULL OR agent_id = ?3) AND (?4 IS NULL OR upstream = ?4)
+           AND (?5 IS NULL OR protocol = ?5) AND {column} IS NOT NULL
+         ORDER BY {column} LIMIT {MAX_STATS_ROWS}"
+        ))
+        .map_err(metrics_query_error)?;
+    statement
+        .query_map(
+            rusqlite::params![
+                sqlite_timestamp(query.cutoff_ms.unwrap_or(0)),
+                sqlite_timestamp(query.until_ms),
+                query.filter.agent_id,
+                upstream,
+                query.filter.source,
+            ],
+            |row| row.get(0),
+        )
+        .map_err(metrics_query_error)?
+        .collect::<Result<_, _>>()
+        .map_err(metrics_query_error)
+}
+
+fn sqlite_timestamp(value: u64) -> i64 {
+    i64::try_from(value).unwrap_or(i64::MAX)
+}
+
+fn metrics_query_error(error: impl std::fmt::Display) -> String {
+    format!("metrics query: {error}")
+}
+
+// SQLite applies the host timezone, including offsets that change by less
+// than an hour. If rounding down crosses an offset change, the new bucket
+// begins at the transition rather than on the previous offset's clock.
+fn local_hour_bucket_sql(milliseconds: &str) -> String {
+    let epoch = format!("({milliseconds} / 1000)");
+    format!(
+        "(WITH RECURSIVE bucket(observed, nominal, utc_shift) AS (
+            SELECT {epoch},
+                   {epoch} - CAST(strftime('%M', {epoch}, 'unixepoch', 'localtime') AS INTEGER) * 60 - {epoch} % 60,
+                   unixepoch({epoch}, 'unixepoch', 'localtime') - {epoch}
+         ), edge(low, high, utc_shift) AS (
+            SELECT nominal, observed, utc_shift FROM bucket
+             WHERE unixepoch(nominal, 'unixepoch', 'localtime') - nominal <> utc_shift
+            UNION ALL
+            SELECT CASE WHEN unixepoch((low + high) / 2, 'unixepoch', 'localtime') - (low + high) / 2 = utc_shift
+                        THEN low ELSE (low + high) / 2 END,
+                   CASE WHEN unixepoch((low + high) / 2, 'unixepoch', 'localtime') - (low + high) / 2 = utc_shift
+                        THEN (low + high) / 2 ELSE high END,
+                   utc_shift FROM edge WHERE high - low > 1
+         )
+         SELECT COALESCE((SELECT high FROM edge WHERE high - low <= 1), nominal) * 1000 FROM bucket)"
+    )
+}
+
+fn correlate_native_usage(
+    connection: &Connection,
+    query: DashboardQuery<'_>,
+    local: &mut [LocalUsageRow],
+) -> Result<bool, String> {
+    let has_claude_index = connection
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_schema
+             WHERE type = 'table' AND name = 'claude_message_correlation')",
+            [],
+            |row| row.get::<_, bool>(0),
+        )
+        .map_err(metrics_query_error)?;
+    let mut request_id = connection
+        .prepare(
+            "SELECT EXISTS(SELECT 1 FROM requests WHERE request_id = ?1 AND request_id <> ''
+            AND agent_id = ?2 AND started_at_ms >= ?3 AND started_at_ms < ?4)",
+        )
+        .map_err(metrics_query_error)?;
+    let mut client_message = has_claude_index
+        .then(|| {
+            connection.prepare(
+                "SELECT COUNT(*) FROM (
+            SELECT 1 FROM claude_message_correlation AS identity JOIN requests AS receipt
+                ON receipt.request_id = identity.request_id AND receipt.request_id <> ''
+             WHERE identity.message_digest = ?1 AND receipt.agent_id = 'claude-code'
+               AND receipt.started_at_ms >= ?2 AND receipt.started_at_ms < ?3
+             LIMIT 2
+        )",
+            )
+        })
+        .transpose()
+        .map_err(metrics_query_error)?;
+    let mut message_counts = BTreeMap::<String, u8>::new();
+    if has_claude_index {
+        for row in local.iter().filter(|row| row.agent_id == "claude-code") {
+            if let Some(digest) = local_claude_message_digest(row) {
+                let count = message_counts.entry(digest).or_default();
+                *count = count.saturating_add(1);
+            }
+        }
+    }
+    let mut ambiguous = false;
+    for row in local.iter_mut().filter(|row| !row.via_gateway) {
+        // Match an earlier gateway start to the native record's own timestamp,
+        // independent of which reporting boundary the user selected.
+        let lower = sqlite_timestamp(row.observed_at_ms.saturating_sub(3_600_000));
+        let upper = sqlite_timestamp(query.until_ms.min(row.observed_at_ms.saturating_add(1)));
+        if let Some(id) = &row.request_id
+            && request_id
+                .query_row(
+                    rusqlite::params![id, row.agent_id, lower, upper],
+                    |result| result.get::<_, bool>(0),
+                )
+                .map_err(metrics_query_error)?
+        {
+            row.via_gateway = true;
+            continue;
+        }
+        if row.agent_id == "claude-code"
+            && let Some(digest) = local_claude_message_digest(row)
+            && let Some(statement) = client_message.as_mut()
+        {
+            let count = statement
+                .query_row(rusqlite::params![&digest, lower, upper], |result| {
+                    result.get::<_, u32>(0)
+                })
+                .map_err(metrics_query_error)?;
+            let uniquely_observed = message_counts.get(&digest) == Some(&1);
+            row.via_gateway = count == 1 && uniquely_observed;
+            ambiguous |= count > 0
+                && !row.via_gateway
+                && query
+                    .filter
+                    .model
+                    .is_none_or(|model| row.model.as_deref() == Some(model));
+        }
+    }
+    claude_correlation_incomplete(connection, query, local, has_claude_index, ambiguous)
+}
+
+fn local_claude_message_digest(row: &LocalUsageRow) -> Option<String> {
+    crate::claude_correlation::message_digest(
+        row.client_message_id.as_deref()?,
+        row.model.as_deref()?,
+    )
+}
+
+fn claude_correlation_incomplete(
+    connection: &Connection,
+    query: DashboardQuery<'_>,
+    local: &[LocalUsageRow],
+    has_claude_index: bool,
+    ambiguous: bool,
+) -> Result<bool, String> {
+    let relevant_unmatched = |row: &&LocalUsageRow| {
+        !row.via_gateway
+            && row.agent_id == "claude-code"
+            && query
+                .filter
+                .model
+                .is_none_or(|model| row.model.as_deref() == Some(model))
+    };
+    let mut unmatched = local.iter().filter(relevant_unmatched).peekable();
+    if unmatched.peek().is_none() {
+        return Ok(false);
+    }
+    if ambiguous {
+        return Ok(true);
+    }
+    let lacks_message_identity = unmatched.any(|row| local_claude_message_digest(row).is_none());
+    let complete = if has_claude_index && !lacks_message_identity {
+        "AND NOT EXISTS (SELECT 1 FROM claude_message_correlation AS identity
+                         WHERE identity.request_id = receipt.request_id
+                           AND identity.message_digest GLOB 'v2:*')"
+    } else {
+        ""
+    };
+    connection.query_row(
+        &format!("SELECT EXISTS(SELECT 1 FROM requests AS receipt WHERE receipt.agent_id = 'claude-code'
+          AND receipt.started_at_ms >= ?1 AND receipt.started_at_ms < ?2
+          AND (?3 IS NULL OR receipt.model = ?3) {complete})"),
+        rusqlite::params![sqlite_timestamp(query.cutoff_ms.unwrap_or(0).saturating_sub(3_600_000)), sqlite_timestamp(query.until_ms), query.filter.model],
+        |row| row.get(0),
+    ).map_err(metrics_query_error)
+}
+
+fn summarize_dashboard(
+    rows: Vec<&Row>,
+    query: DashboardQuery<'_>,
+    mut providers: BTreeSet<String>,
+    mut models: BTreeSet<String>,
+    claude_legacy_correlation_partial: bool,
+) -> Result<DashboardReport, String> {
+    let mut model_agents = BTreeMap::<String, BTreeSet<String>>::new();
+    let mut trend_agents = BTreeMap::<(u64, String), u64>::new();
+    let mut trend_models = BTreeMap::<(u64, String), u64>::new();
+    let mut selected = Vec::new();
+    for row in rows {
+        if query
+            .filter
+            .agent_id
+            .is_some_and(|id| row.agent_id.as_deref() != Some(id))
+        {
+            continue;
+        }
+        if let Some(upstream) = &row.upstream {
+            providers.insert(upstream.clone());
+        }
+        if query
+            .filter
+            .upstream
+            .is_some_and(|id| row.upstream.as_deref() != Some(id))
+        {
+            continue;
+        }
+        if let Some(model) = &row.model {
+            models.insert(model.clone());
+        }
+        if query
+            .filter
+            .model
+            .is_none_or(|model| row.model.as_deref() == Some(model))
+        {
+            selected.push(row);
+            if let Some(agent) = &row.agent_id {
+                model_agents
+                    .entry(row.key(GroupBy::Model))
+                    .or_default()
+                    .insert(agent.clone());
+            }
+            let (input, output) = row
+                .observation
+                .map_or((row.input_tokens, row.output_tokens), |usage| {
+                    (usage.input_tokens, usage.output_tokens)
+                });
+            let tokens = [input, output]
+                .into_iter()
+                .flatten()
+                .fold(0_u64, u64::saturating_add);
+            if tokens > 0 {
+                let time = if query.trend_by == GroupBy::Hour {
+                    row.hour_bucket_ms
+                } else {
+                    row.day_bucket_ms
+                };
+                let agent = row.key(GroupBy::Agent);
+                let total = trend_agents.entry((time, agent)).or_default();
+                *total = total.saturating_add(tokens);
+                let model_total = trend_models
+                    .entry((time, row.key(GroupBy::Model)))
+                    .or_default();
+                *model_total = model_total.saturating_add(tokens);
+            }
+        }
+    }
+    enforce_stats_row_limit(selected.len())?;
+    Ok(DashboardReport {
+        usage: report_for_rows(&selected, Some(query.group_by)),
+        trend: report_for_rows(&selected, Some(query.trend_by)),
+        providers: providers.into_iter().collect(),
+        models: models.into_iter().collect(),
+        model_agents: model_agents
+            .into_iter()
+            .map(|(model, agents)| (model, agents.into_iter().collect()))
+            .collect(),
+        trend_agents: trend_agents
+            .into_iter()
+            .map(|((time, agent), tokens)| (time, agent, tokens))
+            .collect(),
+        trend_models: trend_models
+            .into_iter()
+            .map(|((time, model), tokens)| (time, model, tokens))
+            .collect(),
+        claude_legacy_correlation_partial,
+    })
+}
+
+fn map_local_rows(
+    local: Vec<LocalUsageRow>,
+    start_ms: u64,
+    until_ms: u64,
+    prices: &BTreeMap<String, LocalModelPrice>,
+) -> Result<Vec<Row>, String> {
+    if local.is_empty() {
+        return Ok(Vec::new());
+    }
+    let connection = Connection::open_in_memory().map_err(|error| error.to_string())?;
+    let hour = local_hour_bucket_sql("?1");
+    let mut bucket = connection
+        .prepare(&format!(
+            "SELECT {hour}, unixepoch(date(?1 / 1000, 'unixepoch', 'localtime'), 'utc') * 1000",
+        ))
+        .map_err(|error| error.to_string())?;
+    local
+        .into_iter()
+        .filter(|row| !row.via_gateway && (start_ms..until_ms).contains(&row.observed_at_ms))
+        .map(|row| {
+            let (hour, day) = bucket
+                .query_row(
+                    [i64::try_from(row.observed_at_ms).unwrap_or(i64::MAX)],
+                    |sql| {
+                        Ok((
+                            sql.get::<_, i64>(0)?.max(0).cast_unsigned(),
+                            sql.get::<_, i64>(1)?.max(0).cast_unsigned(),
+                        ))
+                    },
+                )
+                .map_err(|error| error.to_string())?;
+            let mut row = Row {
+                agent_id: Some(row.agent_id),
+                model: row.model,
+                input_tokens: row.input_tokens,
+                output_tokens: row.output_tokens,
+                cache_read_tokens: row.cache_read_tokens,
+                cache_write_tokens: row.cache_write_tokens,
+                reasoning_tokens: row.reasoning_tokens,
+                hour_bucket_ms: hour,
+                day_bucket_ms: day,
+                observation: Some(token_station_metrics::UsageObservation {
+                    input_tokens: row.input_tokens,
+                    output_tokens: row.output_tokens,
+                    cache_read_tokens: row.cache_read_tokens,
+                    cache_write_tokens: row.cache_write_tokens,
+                    cache_write_5m_tokens: row.cache_write_5m_tokens,
+                    cache_write_1h_tokens: row.cache_write_1h_tokens,
+                    reasoning_tokens: row.reasoning_tokens,
+                    incomplete: row.input_tokens.is_none() || row.output_tokens.is_none(),
+                    ..Default::default()
+                }),
+                local_session: true,
+                ..Row::default()
+            };
+            row.cost_micros = row
+                .model
+                .as_deref()
+                .and_then(|model| prices.get(model))
+                .and_then(|price| price.cost_micros(&row.complete_usage()?));
+            Ok(row)
+        })
+        .collect()
 }
 
 /// Constant-memory spending totals for one Agent and one budget period.
@@ -315,14 +829,13 @@ fn select_rows(
     end_ms: Option<u64>,
     filter: StatsFilter<'_>,
 ) -> Result<Vec<Row>, String> {
+    let hour = local_hour_bucket_sql("started_at_ms");
     let mut statement = connection
-        .prepare(
+        .prepare(&format!(
             "SELECT latency_ms, status, error_code, agent_id, upstream, model, pool,
                     input_tokens, output_tokens, cache_read_tokens, cache_write_tokens,
                     reasoning_tokens, cost_micros,
-                    CAST(strftime('%s',
-                        strftime('%Y-%m-%d %H:00:00', started_at_ms / 1000, 'unixepoch', 'localtime'),
-                        'utc') AS INTEGER) * 1000,
+                    {hour},
                     CAST(strftime('%s',
                         date(started_at_ms / 1000, 'unixepoch', 'localtime'),
                         'utc') AS INTEGER) * 1000,
@@ -340,7 +853,7 @@ fn select_rows(
                AND (?4 IS NULL OR protocol = ?4)
                AND (?5 IS NULL OR upstream = ?5)
                AND (?6 IS NULL OR model = ?6)",
-        )
+        ))
         .map_err(|error| format!("metrics query: {error}"))?;
     let mapped = statement
         .query_map(
@@ -378,6 +891,7 @@ fn select_rows(
                     observation: crate::store::read_usage_observation(row, 18)?,
                     cost_kind: row.get(19)?,
                     subscription_billing: row.get(20)?,
+                    local_session: false,
                 })
             },
         )
@@ -477,7 +991,9 @@ pub fn render(report: &Report, group_by: Option<GroupBy>) -> String {
     out
 }
 
+#[derive(Default)]
 struct Row {
+    local_session: bool,
     latency_ms: u64,
     status: u16,
     error_code: Option<String>,
@@ -503,6 +1019,26 @@ struct Row {
 }
 
 impl Row {
+    fn complete_usage(&self) -> Option<token_station_protocol::Usage> {
+        let (input, output) = self
+            .observation
+            .map_or((self.input_tokens, self.output_tokens), |observation| {
+                (observation.input_tokens, observation.output_tokens)
+            });
+        let mut usage = token_station_protocol::Usage {
+            input_tokens: input?,
+            output_tokens: output?,
+            cache_read_tokens: self.cache_read_tokens.unwrap_or(0),
+            cache_write_tokens: self.cache_write_tokens.unwrap_or(0),
+            reasoning_tokens: self.reasoning_tokens.unwrap_or(0),
+            ..Default::default()
+        };
+        if let Some(observation) = self.observation {
+            observation.apply(&mut usage);
+        }
+        crate::accounting::can_estimate(&usage, self.observation).then_some(usage)
+    }
+
     fn is_error(&self) -> bool {
         self.status != 499 && (self.error_code.is_some() || self.status >= 400)
     }
@@ -511,6 +1047,16 @@ impl Row {
     /// decision existed have no upstream/model/pool and bucket together.
     fn key(&self, by: GroupBy) -> String {
         let unrouted = || "(unrouted)".to_owned();
+        if self.local_session {
+            match by {
+                GroupBy::Upstream | GroupBy::Pool | GroupBy::Engine | GroupBy::Fallback => {
+                    return "(local-session)".to_owned();
+                }
+                GroupBy::Status => return "(unknown-status)".to_owned(),
+                GroupBy::Model if self.model.is_none() => return "(unknown-model)".to_owned(),
+                _ => {}
+            }
+        }
         match by {
             GroupBy::Agent => self.agent_id.clone().unwrap_or_else(unrouted),
             GroupBy::Upstream => self.upstream.clone().unwrap_or_else(unrouted),
@@ -584,26 +1130,15 @@ fn record_usage_population(bucket: &mut Aggregate, row: &Row) -> bool {
 
 fn aggregate<'a>(rows: impl Iterator<Item = &'a Row>) -> Aggregate {
     let mut latencies = Vec::new();
-    let mut bucket = Aggregate {
-        requests: 0,
-        errors: 0,
-        p50_latency_ms: 0,
-        p95_latency_ms: 0,
-        input_tokens: 0,
-        legacy_input_requests: 0,
-        output_tokens: 0,
-        cache_read_tokens: 0,
-        cache_write_tokens: 0,
-        reasoning_tokens: 0,
-        cost_micros: None,
-        priced_requests: 0,
-        unpriced_requests: 0,
-        ..Aggregate::default()
-    };
+    let mut bucket = Aggregate::default();
     for row in rows {
         bucket.requests += 1;
         bucket.errors += u64::from(row.is_error());
-        latencies.push(row.latency_ms);
+        if row.local_session {
+            bucket.local_session_requests += 1;
+        } else {
+            latencies.push(row.latency_ms);
+        }
         let input = row
             .observation
             .map_or(row.input_tokens, |value| value.input_tokens);
@@ -658,21 +1193,7 @@ fn aggregate<'a>(rows: impl Iterator<Item = &'a Row>) -> Aggregate {
             }
         } else {
             bucket.unpriced_requests = bucket.unpriced_requests.saturating_add(1);
-            let mut usage = token_station_protocol::Usage {
-                input_tokens: input.unwrap_or(0),
-                output_tokens: output.unwrap_or(0),
-                cache_read_tokens: row.cache_read_tokens.unwrap_or(0),
-                cache_write_tokens: row.cache_write_tokens.unwrap_or(0),
-                reasoning_tokens: row.reasoning_tokens.unwrap_or(0),
-                ..token_station_protocol::Usage::default()
-            };
-            if let Some(observation) = row.observation {
-                observation.apply(&mut usage);
-            }
-            let complete_usage = input.is_some()
-                && output.is_some()
-                && crate::accounting::can_estimate(&usage, row.observation);
-            if complete_usage {
+            if row.complete_usage().is_some() {
                 bucket.missing_price_requests += 1;
             } else {
                 bucket.missing_usage_requests += 1;
@@ -704,9 +1225,11 @@ fn percentage(part: u64, whole: u64) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::{
-        GroupBy, MAX_STATS_ROWS, StatsFilter, collect, enforce_stats_row_limit, parse_since,
+        DashboardQuery, GroupBy, LocalUsageRow, MAX_STATS_ROWS, StatsFilter, UsageSource, collect,
+        collect_dashboard, enforce_stats_row_limit, parse_since,
     };
     use crate::store::SqliteStore;
+    use std::collections::BTreeMap;
     use std::path::PathBuf;
     use token_station_metrics::{RecordedDecidedBy, Recorder, RequestRecord, RoutingRecord};
     use token_station_router_core::RequestFeatures;
@@ -1185,6 +1708,416 @@ mod tests {
             super::cutoff_from_since("all", 2 * 86_400_000).unwrap(),
             None
         );
+    }
+
+    #[test]
+    fn dashboard_hour_bucket_preserves_the_observed_utc_offset() {
+        let connection = rusqlite::Connection::open_in_memory().unwrap();
+        let hour = super::local_hour_bucket_sql("?1");
+        let offset = |seconds| -> i64 {
+            connection
+                .query_row(
+                    "SELECT unixepoch(?1, 'unixepoch', 'localtime') - ?1",
+                    [seconds],
+                    |row| row.get(0),
+                )
+                .unwrap()
+        };
+        for (observation, transition, before, after) in [
+            (
+                "2026-10-03T15:45:00Z",
+                "2026-10-03T15:30:00Z",
+                37_800,
+                39_600,
+            ),
+            (
+                "2026-04-04T15:15:00Z",
+                "2026-04-04T15:00:00Z",
+                39_600,
+                37_800,
+            ),
+        ] {
+            let epoch = |time| -> i64 {
+                connection
+                    .query_row("SELECT unixepoch(?1)", [time], |row| row.get(0))
+                    .unwrap()
+            };
+            let observed = epoch(observation);
+            let transition = epoch(transition);
+            let bucket = connection
+                .query_row(&format!("SELECT {hour}"), [observed * 1000], |row| {
+                    row.get::<_, i64>(0)
+                })
+                .unwrap()
+                / 1000;
+            assert!(bucket <= observed && observed - bucket < 3600);
+            assert_eq!(offset(bucket), offset(observed));
+            if offset(transition - 1) == before && offset(observed) == after {
+                assert_eq!(bucket, transition);
+            }
+        }
+    }
+
+    #[test]
+    fn dashboard_calendar_windows_start_at_local_midnight() {
+        let connection = rusqlite::Connection::open_in_memory().unwrap();
+        let timestamp = |value: &str| -> u64 {
+            connection
+                .query_row("SELECT unixepoch(?1, 'utc') * 1000", [value], |row| {
+                    row.get::<_, i64>(0)
+                })
+                .unwrap()
+                .cast_unsigned()
+        };
+        let now = timestamp("2026-12-02 11:30:00");
+        for (range, date) in [
+            ("today", "2026-12-02 00:00:00"),
+            ("calendar-7d", "2026-11-26 00:00:00"),
+            ("calendar-30d", "2026-11-03 00:00:00"),
+        ] {
+            assert_eq!(
+                super::cutoff_from_since(range, now).unwrap(),
+                Some(timestamp(date))
+            );
+        }
+    }
+
+    #[test]
+    fn dashboard_preserves_agent_and_model_attribution_and_counts_shared_ids_once() {
+        let path =
+            std::env::temp_dir().join(format!("ts-dashboard-stats-{}.sqlite", std::process::id()));
+        std::fs::remove_file(&path).ok();
+        let store = SqliteStore::open(&path).unwrap();
+        let mut gateway = record(1_000, 75, 200, Some("gateway"), Some((20, 5)));
+        gateway.agent_id = Some("claude-code".into());
+        gateway.request_id = "request-shared".into();
+        store.record(&gateway);
+        let mut grok = record(2_000, 85, 200, Some("provider"), Some((10, 4)));
+        grok.agent_id = Some("grok-build".into());
+        grok.routing.as_mut().unwrap().model = "grok-model".into();
+        store.record(&grok);
+        let local = |request_id: Option<&str>, observed_at_ms, via_gateway| LocalUsageRow {
+            agent_id: "claude-code".into(),
+            model: Some("m1".into()),
+            observed_at_ms,
+            request_id: request_id.map(str::to_owned),
+            input_tokens: Some(20),
+            output_tokens: Some(5),
+            via_gateway,
+            ..Default::default()
+        };
+        let rows = vec![
+            local(Some("request-shared"), 1_080, false),
+            local(Some("independent"), 1_080, false),
+            local(None, 1_090, true),
+            local(Some("old"), 998, false),
+        ];
+        let query = DashboardQuery {
+            cutoff_ms: Some(1_000),
+            until_ms: 3_000,
+            group_by: GroupBy::Agent,
+            trend_by: GroupBy::Hour,
+            source: UsageSource::Combined,
+            filter: StatsFilter::default(),
+            local_prices: &BTreeMap::new(),
+        };
+        let report = collect_dashboard(&path, query, rows).unwrap();
+        assert_eq!(report.usage.total.requests, 3);
+        assert_eq!(report.usage.total.local_session_requests, 1);
+        assert_eq!(report.usage.total.input_tokens, 50);
+        assert_eq!(report.usage.total.p95_latency_ms, 85);
+        assert_eq!(report.usage.groups[0].0, "claude-code");
+        assert_eq!(report.usage.groups[1].0, "grok-build");
+        assert!(report.models.iter().any(|model| model == "grok-model"));
+        assert_eq!(report.model_agents["grok-model"], ["grok-build"]);
+        assert_eq!(
+            report.trend_models,
+            [(0, "grok-model".to_owned(), 14), (0, "m1".to_owned(), 50)]
+        );
+        let local_only = collect_dashboard(
+            &path,
+            DashboardQuery {
+                source: UsageSource::Local,
+                ..query
+            },
+            vec![
+                local(Some("request-shared"), 1_080, false),
+                local(None, 1_080, false),
+            ],
+        )
+        .unwrap();
+        assert_eq!(local_only.usage.total.requests, 1);
+        assert_eq!(local_only.usage.total.p95_latency_ms, 0);
+        assert_eq!(local_only.usage.total.cost_micros, None);
+        assert_eq!(local_only.trend_models, [(0, "m1".to_owned(), 25)]);
+        let filtered = collect_dashboard(
+            &path,
+            DashboardQuery {
+                filter: StatsFilter {
+                    model: Some("grok-model"),
+                    ..Default::default()
+                },
+                ..query
+            },
+            Vec::new(),
+        )
+        .unwrap();
+        assert_eq!(filtered.trend_models, [(0, "grok-model".to_owned(), 14)]);
+        drop(store);
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn dashboard_correlates_the_delivered_claude_message_across_different_request_ids() {
+        let path = fixture("dashboard-claude-correlation");
+        let store = SqliteStore::open(&path).unwrap();
+        let mut gateway = record(1_000, 75, 200, Some("gateway"), Some((20, 5)));
+        gateway.agent_id = Some("claude-code".into());
+        gateway.request_id = "req_token_station".into();
+        gateway.claude_message_digest =
+            crate::claude_correlation::message_digest("msg_delivered", "m1");
+        store.record(&gateway);
+        let local = |message: &str| LocalUsageRow {
+            agent_id: "claude-code".into(),
+            model: Some("m1".into()),
+            observed_at_ms: 1_080,
+            request_id: Some(format!("req_{message}")),
+            client_message_id: Some(message.into()),
+            input_tokens: Some(20),
+            output_tokens: Some(5),
+            ..Default::default()
+        };
+        let query = DashboardQuery {
+            cutoff_ms: Some(1_000),
+            until_ms: 3_000,
+            group_by: GroupBy::Model,
+            trend_by: GroupBy::Hour,
+            source: UsageSource::Combined,
+            filter: StatsFilter {
+                agent_id: Some("claude-code"),
+                ..StatsFilter::default()
+            },
+            local_prices: &BTreeMap::new(),
+        };
+        let rows = || vec![local("msg_delivered"), local("msg_direct")];
+        let report = collect_dashboard(&path, query, rows()).unwrap();
+        assert_eq!(report.usage.total.requests, 2);
+        assert_eq!(report.usage.total.local_session_requests, 1);
+        let local_only = collect_dashboard(
+            &path,
+            DashboardQuery {
+                source: UsageSource::Local,
+                ..query
+            },
+            rows(),
+        )
+        .unwrap();
+        assert_eq!(local_only.usage.total.requests, 1);
+        assert!(!report.claude_legacy_correlation_partial);
+        let different_model = || LocalUsageRow {
+            model: Some("another-model".into()),
+            request_id: None,
+            ..local("msg_delivered")
+        };
+        let mismatch = collect_dashboard(&path, query, vec![different_model()]).unwrap();
+        assert_eq!(mismatch.usage.total.requests, 2);
+        assert_eq!(mismatch.usage.total.local_session_requests, 1);
+        let both_models = collect_dashboard(
+            &path,
+            query,
+            vec![local("msg_delivered"), different_model()],
+        )
+        .unwrap();
+        assert_eq!(both_models.usage.total.requests, 2);
+        assert_eq!(both_models.usage.total.local_session_requests, 1);
+        // Different native calls can contain the same message ID from a
+        // compatible endpoint. Without one-to-one evidence, retain both.
+        let mut duplicate_message = local("msg_delivered");
+        duplicate_message.request_id = Some("req_another_native_call".into());
+        let ambiguous = collect_dashboard(
+            &path,
+            query,
+            vec![local("msg_delivered"), duplicate_message],
+        )
+        .unwrap();
+        assert_eq!(ambiguous.usage.total.local_session_requests, 2);
+        assert!(ambiguous.claude_legacy_correlation_partial);
+        let mut no_identity = local("msg_direct");
+        no_identity.request_id = None;
+        no_identity.client_message_id = None;
+        let uncertain = collect_dashboard(&path, query, vec![no_identity]).unwrap();
+        assert_eq!(uncertain.usage.total.requests, 2);
+        assert!(uncertain.claude_legacy_correlation_partial);
+        let connection = rusqlite::Connection::open(&path).unwrap();
+        connection
+            .execute(
+                "UPDATE claude_message_correlation SET message_digest = 'early-digest'",
+                [],
+            )
+            .unwrap();
+        let early_digest = collect_dashboard(&path, query, rows()).unwrap();
+        assert_eq!(early_digest.usage.total.requests, 3);
+        assert!(early_digest.claude_legacy_correlation_partial);
+        connection
+            .execute("DROP TABLE claude_message_correlation", [])
+            .unwrap();
+        let legacy = collect_dashboard(&path, query, rows()).unwrap();
+        assert_eq!(legacy.usage.total.requests, 3);
+        assert!(legacy.claude_legacy_correlation_partial);
+        drop(connection);
+        drop(store);
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn dashboard_filters_before_the_receipt_materialization_limit() {
+        let path = fixture("dashboard-limit-filters");
+        let store = SqliteStore::open(&path).unwrap();
+        let mut target = record(1_000, 75, 200, Some("target-provider"), Some((20, 5)));
+        target.agent_id = Some("target".into());
+        target.request_id = "req_target".into();
+        store.record(&target);
+        let connection = rusqlite::Connection::open(&path).unwrap();
+        connection.execute(
+            "INSERT INTO requests
+                (started_at_ms, latency_ms, protocol, requested_model, stream, status, attempts, agent_id, upstream, model)
+             SELECT 1000, 0, 'mock', 'mock', 0, 200, 1, 'other', 'other-provider', 'other-model'
+             FROM (WITH RECURSIVE counts(n) AS (VALUES (1) UNION ALL SELECT n + 1 FROM counts WHERE n < 100000) SELECT n FROM counts)",
+            [],
+        ).unwrap();
+        let query = DashboardQuery {
+            cutoff_ms: Some(1_000),
+            until_ms: 3_000,
+            group_by: GroupBy::Model,
+            trend_by: GroupBy::Hour,
+            source: UsageSource::Gateway,
+            filter: StatsFilter {
+                agent_id: Some("target"),
+                ..Default::default()
+            },
+            local_prices: &BTreeMap::new(),
+        };
+        let report = collect_dashboard(&path, query, Vec::new()).unwrap();
+        assert_eq!(report.usage.total.requests, 1);
+        assert_eq!(report.providers, ["target-provider"]);
+        let no_local = collect_dashboard(
+            &path,
+            DashboardQuery {
+                source: UsageSource::Local,
+                filter: StatsFilter::default(),
+                ..query
+            },
+            Vec::new(),
+        )
+        .unwrap();
+        assert_eq!(no_local.usage.total.requests, 0);
+        drop(connection);
+        drop(store);
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn dashboard_prices_native_token_classes_without_repricing_gateway_receipts() {
+        let path = std::env::temp_dir().join(format!(
+            "ts-stats-{}-local-prices.sqlite",
+            std::process::id()
+        ));
+        std::fs::remove_file(&path).ok();
+        let store = SqliteStore::open(&path).unwrap();
+        let mut gateway = record(1_000, 75, 200, Some("gateway"), Some((20, 5)));
+        gateway.agent_id = Some("claude-code".into());
+        gateway.request_id = "shared".into();
+        gateway.cost_micros = Some(50_000);
+        gateway.cost_kind = token_station_metrics::CostKind::Actual;
+        store.record(&gateway);
+        let local = |model: &str| LocalUsageRow {
+            agent_id: "claude-code".into(),
+            model: Some(model.into()),
+            observed_at_ms: 1_080,
+            input_tokens: Some(400_000),
+            output_tokens: Some(100_000),
+            cache_read_tokens: Some(100_000),
+            cache_write_tokens: Some(200_000),
+            cache_write_5m_tokens: Some(100_000),
+            cache_write_1h_tokens: Some(100_000),
+            reasoning_tokens: Some(25_000),
+            ..Default::default()
+        };
+        let base = crate::pricing::ModelPrice {
+            input_per_mtok: 2_000_000,
+            output_per_mtok: 10_000_000,
+            cache_read_per_mtok: 100_000,
+            cache_write_5m_per_mtok: Some(2_500_000),
+            cache_write_1h_per_mtok: Some(4_000_000),
+            ..Default::default()
+        };
+        let local_prices = BTreeMap::from([
+            (
+                "priced".to_owned(),
+                super::LocalModelPrice {
+                    base: base.into(),
+                    context_tiers: BTreeMap::from([(
+                        300_000,
+                        crate::pricing::ModelPrice {
+                            input_per_mtok: 3_000_000,
+                            ..base
+                        }
+                        .into(),
+                    )]),
+                },
+            ),
+            ("free".to_owned(), super::LocalModelPrice::default()),
+        ]);
+        let report = collect_dashboard(
+            &path,
+            DashboardQuery {
+                cutoff_ms: None,
+                until_ms: 3_000,
+                group_by: GroupBy::Model,
+                trend_by: GroupBy::Hour,
+                source: UsageSource::Combined,
+                filter: StatsFilter::default(),
+                local_prices: &local_prices,
+            },
+            vec![
+                LocalUsageRow {
+                    request_id: Some("shared".into()),
+                    ..local("priced")
+                },
+                local("priced"),
+                local("free"),
+                local("priced-fast"),
+                LocalUsageRow {
+                    output_tokens: None,
+                    ..local("priced")
+                },
+                LocalUsageRow {
+                    cache_write_1h_tokens: Some(400_000),
+                    ..local("priced")
+                },
+            ],
+        )
+        .unwrap();
+        let total = &report.usage.total;
+        assert_eq!(total.requests, 6);
+        assert_eq!(total.priced_requests, 3);
+        assert_eq!(total.unpriced_requests, 3);
+        assert_eq!(total.missing_price_requests, 1);
+        assert_eq!(total.missing_usage_requests, 2);
+        assert_eq!(total.actual_cost_requests, 1);
+        assert_eq!(total.estimated_cost_requests, 2);
+        assert_eq!(total.cost_micros, Some(2_010_000));
+        let groups: BTreeMap<_, _> = report.usage.groups.into_iter().collect();
+        assert_eq!(groups["priced"].cost_micros, Some(1_960_000));
+        assert_eq!(groups["free"].cost_micros, Some(0));
+        assert_eq!(groups["priced-fast"].cost_micros, None);
+        assert_eq!(report.trend.groups[0].1.cost_micros, total.cost_micros);
+        assert_eq!(
+            collect(&path, None, None).unwrap().total.cost_micros,
+            Some(50_000)
+        );
+        drop(store);
+        std::fs::remove_file(path).unwrap();
     }
 
     #[test]

@@ -40,6 +40,15 @@ pub struct Connection {
     pub metadata: BTreeMap<String, serde_json::Value>,
 }
 
+/// A subscription window reported by a native provider or installed client.
+#[derive(Clone, Debug)]
+pub struct UsageWindow {
+    pub label: String,
+    pub remaining_percent: f64,
+    pub reset_at_ms: Option<u64>,
+    pub observed_at_ms: u64,
+}
+
 impl Kind {
     #[must_use]
     pub const fn provider(self) -> &'static str {

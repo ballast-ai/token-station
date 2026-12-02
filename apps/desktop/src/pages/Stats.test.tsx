@@ -142,11 +142,23 @@ describe("usage dashboard and display-only Agent budgets", () => {
     vi.mocked(getStats).mockImplementation(async (_since, by) => ({ ...statsView(by), total: value, groups: [["p", value]] }));
     const { container } = render(<Stats />);
     const overview = await screen.findByLabelText("用量总览");
-    expect(overview.querySelector(".usage-primary-metric strong")).toHaveTextContent(/^6,985,583$/);
+    expect(overview.querySelector(".usage-primary-metric strong")).toHaveTextContent(/^6.99M$/);
+    expect(overview.querySelector(".usage-primary-metric strong")).toHaveAttribute("title", "6,985,583");
     expect(overview.querySelector(".usage-primary-metric small")).not.toHaveTextContent("部分上报");
     expect(container.querySelector(".usage-unpriced-note")).toHaveTextContent("85 次缺少价格 · 0 次用量不完整 · 99 次失败/取消未返回用量");
     expect(screen.getByRole("table").querySelector('td[title="6,985,583"]')).toBeInTheDocument();
     expect(screen.getByRole("group", { name: "Token 构成" })).toHaveTextContent("历史未记录");
+  });
+
+  it("fits a large Token total and shows exactly the four overview metrics", async () => {
+    const value = { ...aggregate, input_tokens: 400_000_000, output_tokens: 53_378_640, cache_read_tokens: 160_000_000 };
+    vi.mocked(getStats).mockImplementation(async (_since, by) => statsView(by, value));
+    const { container } = render(<Stats />);
+    const overview = await screen.findByLabelText("用量总览");
+    expect(within(overview).getByText("453.38M", { exact: true })).toHaveAttribute("title", "453,378,640");
+    expect([...container.querySelectorAll(".usage-primary-metric span, .usage-kpi-grid span")].map((label) => label.textContent))
+      .toEqual(["Token", "请求", "费用", "缓存命中率"]);
+    expect(within(overview).getByText("40.0%", { exact: true })).toBeVisible();
   });
   it("shows partial totals and absent output in the overview, composition, and contribution rows", async () => {
     const value = { ...aggregate, output_tokens: 0, input_reported_requests: 10,
@@ -289,7 +301,9 @@ describe("usage dashboard and display-only Agent budgets", () => {
 
     render(<Stats />);
 
-    expect(within(await screen.findByLabelText("用量总览")).getByText("上报 Token")).toBeInTheDocument();
+    const overview = within(await screen.findByLabelText("用量总览"));
+    expect(overview.getByText("上游输入 + 输出")).toBeInTheDocument();
+    expect(overview.getByText("缓存命中率").parentElement).toHaveTextContent("—");
     const composition = screen.getByRole("group", { name: "Token 构成" });
     expect(within(composition).getByText("上游输入")).toBeInTheDocument();
     expect(within(composition).getByText("2 个历史请求使用上游原始输入")).toBeInTheDocument();
@@ -372,7 +386,8 @@ describe("usage dashboard and display-only Agent budgets", () => {
     });
 
     await user.click(refresh);
-    expect(refresh).toBeDisabled();
+    expect(refresh).toHaveAttribute("aria-disabled", "true");
+    expect(refresh).toHaveFocus();
     expect(refresh).toHaveAttribute("aria-busy", "true");
     expect(screen.getByText("1,500")).toBeInTheDocument();
 
@@ -382,7 +397,7 @@ describe("usage dashboard and display-only Agent budgets", () => {
       await Promise.all(pending.map(({ request }) => request.promise));
     });
 
-    await waitFor(() => expect(refresh).not.toBeDisabled());
+    await waitFor(() => expect(refresh).toHaveAttribute("aria-disabled", "false"));
     expect(refresh).toHaveAttribute("aria-busy", "false");
     expect(screen.getAllByTitle("2,333").length).toBeGreaterThan(0);
   });
@@ -480,16 +495,16 @@ describe("usage dashboard and display-only Agent budgets", () => {
       await Promise.resolve();
     });
 
-    expect(refresh).toBeDisabled();
+    expect(refresh).toHaveAttribute("aria-disabled", "true");
 
     await act(async () => {
       for (const sibling of siblings) sibling.resolve(statsView("agent"));
       await Promise.all(siblings.map(({ promise }) => promise));
     });
-    await waitFor(() => expect(refresh).not.toBeDisabled());
-    expect(within(screen.getByTestId("error-toast-viewport")).getByText(
-      "操作失败：stats failed",
-    )).toBeInTheDocument();
+    await waitFor(() => expect(refresh).toHaveAttribute("aria-disabled", "false"));
+    expect(screen.getByRole("alert")).toHaveTextContent("操作失败：stats failed");
+    expect(screen.getByText("1,500")).toBeVisible();
+    expect(screen.getByRole("button", { name: "重试" })).toBeEnabled();
   });
 
   it("does not start a queued refresh after the page unmounts", async () => {

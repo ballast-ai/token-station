@@ -33,6 +33,7 @@ interface CompactComboboxProps {
   options: CompactComboboxOption[];
   disabled?: boolean;
   placeholder?: string;
+  minMenuWidth?: number;
   onChange: (value: string) => void;
 }
 
@@ -48,6 +49,7 @@ export default function CompactCombobox({
   options,
   disabled = false,
   placeholder,
+  minMenuWidth = 0,
   onChange,
 }: CompactComboboxProps) {
   const { copy } = useLocalizedCopy();
@@ -126,11 +128,13 @@ export default function CompactCombobox({
       const spaceAbove = rect.top - viewportPadding - gap;
       const opensAbove = spaceBelow < minimumMenuHeight && spaceAbove > spaceBelow;
       const maxHeight = Math.max(0, Math.min(maximumMenuHeight, opensAbove ? spaceAbove : spaceBelow));
+      const availableWidth = Math.max(0, window.innerWidth - 2 * viewportPadding);
+      const width = Math.min(availableWidth, Math.max(rect.width, minMenuWidth));
       setPopoverStyle({
-        left: Math.max(viewportPadding, rect.left),
+        left: Math.max(viewportPadding, Math.min(rect.left, window.innerWidth - viewportPadding - width)),
         top: opensAbove ? "auto" : rect.bottom + gap,
         bottom: opensAbove ? window.innerHeight - rect.top + gap : "auto",
-        width: rect.width,
+        width,
         maxHeight,
         transformOrigin: opensAbove ? "bottom" : "top",
       });
@@ -142,7 +146,7 @@ export default function CompactCombobox({
       window.removeEventListener("resize", positionPopover);
       window.removeEventListener("scroll", positionPopover, true);
     };
-  }, [open]);
+  }, [open, minMenuWidth]);
 
   useLayoutEffect(() => {
     if (open) optionRefs.current[activeIndex]?.focus();

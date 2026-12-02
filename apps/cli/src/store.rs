@@ -576,6 +576,17 @@ CREATE TABLE attempts_v19 (
 
 ];
 
+// Optional, additive metadata. A v19 reader or writer can keep using the
+// receipt schema. A dashboard also accepts existing stores without this table.
+const CLAUDE_CORRELATION_SCHEMA: &str = "
+CREATE TABLE IF NOT EXISTS claude_message_correlation (
+    request_id TEXT PRIMARY KEY,
+    message_digest TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS claude_message_digest
+    ON claude_message_correlation (message_digest);
+";
+
 /// One row per exchange, flattened from `RequestRecord`.
 const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS requests (
@@ -751,7 +762,17 @@ CREATE TABLE IF NOT EXISTS conversion_reports (
 pub struct SqliteStore {
     connection: Mutex<Connection>,
     // Drop the connection before releasing the cross-process lifecycle lease.
-    _lifecycle: std::fs::File,
+    _lifecycle: MetricsLifecycleLease,
+}
+
+pub(crate) struct MetricsLifecycleLease(std::fs::File);
+
+impl Drop for MetricsLifecycleLease {
+    fn drop(&mut self) {
+        // A child between fork and exec can still hold a duplicate descriptor.
+        // Release the lock now instead of waiting for all descriptors to close.
+        let _ = self.0.unlock();
+    }
 }
 
 /// Coordinates every CLI and desktop metrics writer with offline restore.
@@ -759,7 +780,7 @@ pub struct SqliteStore {
 pub(crate) fn metrics_lifecycle_lock(
     path: &Path,
     exclusive: bool,
-) -> Result<std::fs::File, String> {
+) -> Result<MetricsLifecycleLease, String> {
     let canonical = canonical_metrics_path(path, 0)
         .map_err(|error| format!("metrics database path `{}`: {error}", path.display()))?;
     let mut name = canonical
@@ -781,11 +802,12 @@ pub(crate) fn metrics_lifecycle_lock(
         file.try_lock_shared()
     };
     result.map_err(|error| format!("Metrics database is in use or cannot be locked: {error}. Stop the running service before restore."))?;
+    let lease = MetricsLifecycleLease(file);
     if canonical.exists() {
         token_station_private_fs::verify_single_link_file(&canonical)
             .map_err(|error| format!("Metrics database requires a single file path: {error}."))?;
     }
-    Ok(file)
+    Ok(lease)
 }
 
 fn canonical_metrics_path(path: &Path, links: usize) -> std::io::Result<std::path::PathBuf> {
@@ -1208,6 +1230,9 @@ impl SqliteStore {
             }
         }
 
+        connection
+            .execute_batch(CLAUDE_CORRELATION_SCHEMA)
+            .map_err(|error| format!("metrics correlation schema: {error}"))?;
         Ok(Self {
             connection: Mutex::new(connection),
             _lifecycle: lifecycle,
@@ -1337,6 +1362,12 @@ impl SqliteStore {
         if inserted == 0 {
             transaction.commit()?;
             return Ok(());
+        }
+        if let Some(digest) = &record.claude_message_digest {
+            transaction.execute(
+                "INSERT INTO claude_message_correlation (request_id, message_digest) VALUES (?1, ?2)",
+                rusqlite::params![record.request_id, digest],
+            )?;
         }
 
         if let Some(diagnostic) = record.classifier_input {
@@ -2204,6 +2235,21 @@ mod fallback_reason_catalogue_tests {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
+    #[test]
+    fn dropping_writer_lease_unlocks_an_inherited_handle() {
+        let path = scratch("inherited-lifecycle-lease");
+        let writer = super::metrics_lifecycle_lock(&path, false).unwrap();
+        // A child between fork and exec still holds the same file description.
+        let inherited = writer.0.try_clone().unwrap();
+        assert!(super::metrics_lifecycle_lock(&path, true).is_err());
+        drop(writer);
+        let restore = super::metrics_lifecycle_lock(&path, true);
+        drop(inherited);
+        drop(restore.expect("a released writer must not block offline restore"));
+        std::fs::remove_file(path.with_extension("sqlite.lifecycle.lock")).unwrap();
+    }
+
     #[test]
     fn classifier_input_round_trips_per_request_and_duplicate_writes_do_not_replace_it() {
         use token_station_metrics::{

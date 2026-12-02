@@ -109,6 +109,17 @@ pub struct QuotaEndpoint {
 }
 
 impl QuotaEndpoint {
+    /// The subscription identified by this endpoint, if it reports a plan.
+    #[must_use]
+    pub const fn subscription_provider(&self) -> Option<&'static str> {
+        match self.provider {
+            QuotaProvider::OpenRouter => None,
+            QuotaProvider::KimiCode => Some("kimi-code"),
+            QuotaProvider::MiniMax => Some("minimax"),
+            QuotaProvider::Zhipu => Some("z-ai"),
+        }
+    }
+
     /// The `MiniMax` general pool counts the text model family. Other pools must
     /// retain their model scope instead of being attached to the whole upstream.
     #[must_use]

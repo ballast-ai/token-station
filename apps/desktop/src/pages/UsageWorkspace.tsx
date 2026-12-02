@@ -3,6 +3,7 @@ import { ArrowUpRight } from "lucide-react";
 import { useLocalizedCopy } from "../components/LanguageProvider";
 import { Button } from "../components/ui/button";
 import Stats from "./Stats";
+import PlanQuotaTable from "../components/PlanQuotaTable";
 
 interface UsageWorkspaceProps {
   onOpenManagement: () => void;
@@ -28,6 +29,7 @@ export default function UsageWorkspace({ onOpenManagement, providers }: UsageWor
         </Button>
       </header>
       <Stats providers={providers} embedded onOpenManagement={onOpenManagement} />
+      <PlanQuotaTable />
     </div>
   );
 }

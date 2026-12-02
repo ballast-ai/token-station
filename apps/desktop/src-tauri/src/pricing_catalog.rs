@@ -13,16 +13,53 @@ use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
+use token_station_cli::config::EgressConfig;
+use token_station_cli::pricing::{ModelPrice, PriceTable};
+use token_station_cli::secrets::SecretStore;
+use token_station_cli::stats::{LocalModelPrice, LocalTokenRates};
 
 const CATALOG_URL: &str = "https://models.dev/api.json";
 const CACHE_TTL: Duration = Duration::from_secs(24 * 60 * 60);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(6);
 const MAX_RESPONSE_BYTES: u64 = 8 * 1024 * 1024;
 const FETCH_COALESCE_TTL: Duration = Duration::from_secs(2);
+const REFERENCE_REFRESH_RETRY: Duration = Duration::from_secs(5 * 60);
 
 static CACHE_WRITE_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
 static CATALOG_FETCH_STATE: OnceLock<Mutex<Option<SharedCatalogFetch>>> = OnceLock::new();
 static CATALOG_OBSERVATION_SEQUENCE: AtomicU64 = AtomicU64::new(0);
+// Published text token rates from https://models.dev/api.json on 2026-12-02.
+static BUNDLED_REFERENCE_CATALOG: OnceLock<BTreeMap<String, CatalogProvider>> = OnceLock::new();
+
+// Each group contains one developer's direct API namespaces. Bare IDs prefer
+// the international catalog where it exists. Multi-brand catalogs are filtered
+// to the developer's own models by reference_model_is_owned.
+const REFERENCE_DEVELOPERS: &[&[&str]] = &[
+    &["openai"],
+    &["anthropic"],
+    &["google"],
+    &["xai"],
+    &["deepseek"],
+    &["alibaba", "alibaba-cn"],
+    &["moonshotai", "moonshotai-cn"],
+    &["zai", "zhipuai"],
+    &["minimax", "minimax-cn"],
+    &["mistral"],
+    &["meta"],
+    &["cohere"],
+    &["perplexity"],
+    &["xiaomi"],
+    &["stepfun"],
+    &["byteplus", "volcengine"],
+    &["tencent-tokenhub"],
+    &["nova", "amazon-bedrock"],
+    &["nvidia"],
+    &["longcat"],
+    &["bailing"],
+    &["sensenova"],
+    &["inception"],
+    &["upstage"],
+];
 
 #[derive(Clone)]
 struct CatalogFetch {
@@ -112,6 +149,148 @@ struct CatalogCost {
     cache_read: Option<f64>,
     cache_write: Option<f64>,
     reasoning: Option<f64>,
+    tiers: Option<Vec<serde_json::Value>>,
+}
+
+#[derive(Deserialize)]
+struct CatalogTier {
+    tier: CatalogTierThreshold,
+    #[serde(flatten)]
+    cost: CatalogCost,
+}
+
+#[derive(Deserialize)]
+struct CatalogTierThreshold {
+    #[serde(rename = "type")]
+    kind: String,
+    size: u64,
+}
+
+impl CatalogCost {
+    fn rates(&self, default_write_multiplier: f64) -> Result<Option<ModelPrice>, String> {
+        let Some(cache_read) = self.cache_read else {
+            return Ok(None);
+        };
+        self.base_rates(default_write_multiplier, cache_read)
+    }
+
+    fn base_rates(
+        &self,
+        default_write_multiplier: f64,
+        cache_read: f64,
+    ) -> Result<Option<ModelPrice>, String> {
+        let (Some(input), Some(output)) = (self.input, self.output) else {
+            return Ok(None);
+        };
+        // A missing write rate uses the standard input rate for that token
+        // class. An explicit zero is still a catalog price.
+        let cache_write = self.cache_write.unwrap_or(input * default_write_multiplier);
+        Ok(Some(ModelPrice {
+            input_per_mtok: usd_per_mtok_to_micros(input)?,
+            output_per_mtok: usd_per_mtok_to_micros(output)?,
+            cache_read_per_mtok: usd_per_mtok_to_micros(cache_read)?,
+            cache_write_per_mtok: usd_per_mtok_to_micros(cache_write)?,
+            reasoning_per_mtok: self.reasoning.map(usd_per_mtok_to_micros).transpose()?,
+            ..ModelPrice::default()
+        }))
+    }
+
+    fn reference_rates(
+        &self,
+        anthropic: bool,
+        bundled_context: Option<&BTreeMap<u64, LocalTokenRates>>,
+    ) -> Option<LocalModelPrice> {
+        let base = reference_cache_rate(
+            self.base_rates(
+                if anthropic { 1.25 } else { 1.0 },
+                self.cache_read.unwrap_or(0.0),
+            )
+            .ok()??,
+            anthropic,
+        )?;
+        let mut context_tiers: BTreeMap<_, _> = self
+            .tiers
+            .iter()
+            .flatten()
+            .filter_map(|tier| {
+                let tier: CatalogTier = serde_json::from_value(tier.clone()).ok()?;
+                if tier.tier.kind != "context" || tier.tier.size == 0 {
+                    return None;
+                }
+                let bundled = bundled_context.and_then(|rates| rates.get(&tier.tier.size));
+                let reference = bundled.map_or(base, |rates| rates.price);
+                let known_cache_read = bundled
+                    .filter(|rates| !rates.missing_cache_read_rate)
+                    .map(|rates| rates.price.cache_read_per_mtok)
+                    .or_else(|| self.cache_read.map(|_| base.cache_read_per_mtok));
+                let rate = |value: Option<f64>, default| {
+                    value
+                        .map(usd_per_mtok_to_micros)
+                        .transpose()
+                        .ok()
+                        .map(|rate| rate.unwrap_or(default))
+                };
+                let price = ModelPrice {
+                    input_per_mtok: rate(tier.cost.input, reference.input_per_mtok)?,
+                    output_per_mtok: rate(tier.cost.output, reference.output_per_mtok)?,
+                    cache_read_per_mtok: rate(
+                        tier.cost.cache_read,
+                        known_cache_read.unwrap_or_default(),
+                    )?,
+                    cache_write_per_mtok: rate(
+                        tier.cost.cache_write,
+                        reference.cache_write_per_mtok,
+                    )?,
+                    reasoning_per_mtok: tier
+                        .cost
+                        .reasoning
+                        .map(usd_per_mtok_to_micros)
+                        .transpose()
+                        .ok()?
+                        .or(reference.reasoning_per_mtok)
+                        .or(base.reasoning_per_mtok),
+                    ..base
+                };
+                Some((
+                    tier.tier.size,
+                    LocalTokenRates {
+                        price: reference_cache_rate(price, anthropic)?,
+                        missing_cache_read_rate: tier.cost.cache_read.is_none()
+                            && known_cache_read.is_none(),
+                    },
+                ))
+            })
+            .collect();
+        if let Some(bundled) = bundled_context {
+            // A shared threshold identifies the same schedule. Restore all
+            // missing stages in that schedule and keep distinct live schedules.
+            if context_tiers.is_empty()
+                || context_tiers
+                    .keys()
+                    .any(|threshold| bundled.contains_key(threshold))
+            {
+                for (&threshold, &rate) in bundled {
+                    context_tiers.entry(threshold).or_insert(rate);
+                }
+            }
+        }
+        Some(LocalModelPrice {
+            base: LocalTokenRates {
+                price: base,
+                missing_cache_read_rate: self.cache_read.is_none(),
+            },
+            context_tiers,
+        })
+    }
+}
+
+fn reference_cache_rate(mut price: ModelPrice, anthropic: bool) -> Option<ModelPrice> {
+    if anthropic {
+        // Anthropic charges 2x the base input rate for a 1h cache write.
+        price.cache_write_1h_per_mtok = Some(price.input_per_mtok.checked_mul(2)?);
+    }
+    price.validate().ok()?;
+    Some(price)
 }
 
 fn validate_unique_provider_namespaces(
@@ -599,6 +778,205 @@ fn suggest_many_from_json(
     Ok(suggestions)
 }
 
+/// Resolve current standard reference prices without sending session metadata
+/// to the catalog or using a gateway channel's account-specific rate.
+pub(crate) fn local_reference_prices(
+    data_dir: &Path,
+    configured: &PriceTable,
+    model_ids: BTreeSet<&str>,
+    egress: Option<(&EgressConfig, &SecretStore)>,
+) -> BTreeMap<String, LocalModelPrice> {
+    let mut prices = BTreeMap::new();
+    let mut remaining = Vec::new();
+    let builtin = PriceTable::builtin();
+    for model in model_ids {
+        if let Some(price) = configured.models.get(model).filter(|price| {
+            // Legacy drafts have no separate origin for an unchanged seed.
+            // Explicit same-amount edits pin an equivalent cache rate.
+            !model.contains('/')
+                && builtin.models.get(model) != Some(*price)
+                && price.validate().is_ok()
+        }) {
+            prices.insert(model.to_owned(), (*price).into());
+            continue;
+        }
+        let (namespace, id) = model.split_once('/').map_or((None, model), |(prefix, id)| {
+            (Some(reference_namespace(prefix)), id)
+        });
+        if namespace.as_ref().is_some_and(|namespace| {
+            !REFERENCE_DEVELOPERS
+                .iter()
+                .any(|group| group.contains(&namespace.as_str()))
+        }) {
+            continue;
+        }
+        remaining.push((model, namespace, id));
+    }
+    if remaining.is_empty() {
+        return prices;
+    }
+    let providers = reference_catalog(data_dir, || {
+        let (egress, secrets) = egress?;
+        fetch_catalog_reusing(egress, secrets, REFERENCE_REFRESH_RETRY).ok()
+    });
+    let bundled = BUNDLED_REFERENCE_CATALOG.get_or_init(|| {
+        serde_json::from_str(include_str!("mainstream-model-prices.json")).unwrap_or_default()
+    });
+    for (model, namespace, id) in remaining {
+        let exact_price = |namespace: &str| {
+            let fallback = developer_reference_price(bundled, namespace, model, id, None);
+            providers
+                .as_ref()
+                .and_then(|catalog| {
+                    developer_reference_price(
+                        catalog,
+                        namespace,
+                        model,
+                        id,
+                        fallback.as_ref().map(|price| &price.context_tiers),
+                    )
+                })
+                .or(fallback)
+        };
+        let public = if let Some(namespace) = namespace.as_deref() {
+            exact_price(namespace)
+        } else {
+            let mut matches = REFERENCE_DEVELOPERS
+                .iter()
+                .filter_map(|group| group.iter().find_map(|namespace| exact_price(namespace)));
+            let first = matches.next();
+            if matches.next().is_some() {
+                continue;
+            }
+            first
+        };
+        if let Some(price) = public.or_else(|| {
+            let maker = infer_official_provider(id);
+            if namespace
+                .as_deref()
+                .is_some_and(|namespace| Some(namespace) != maker)
+            {
+                return None;
+            }
+            reference_cache_rate(*builtin.models.get(id)?, maker == Some("anthropic"))
+                .map(Into::into)
+        }) {
+            prices.insert(model.to_owned(), price);
+        }
+    }
+    prices
+}
+
+fn reference_namespace(prefix: &str) -> String {
+    match prefix {
+        "x-ai" => "xai".to_owned(),
+        "tencent" => "tencent-tokenhub".to_owned(),
+        _ => normalize_provider_id(prefix),
+    }
+}
+
+fn developer_reference_price(
+    catalog: &BTreeMap<String, CatalogProvider>,
+    namespace: &str,
+    raw_model: &str,
+    id: &str,
+    bundled_context: Option<&BTreeMap<u64, LocalTokenRates>>,
+) -> Option<LocalModelPrice> {
+    let models = &catalog.get(namespace)?.models;
+    let (key, entry) = models
+        .get_key_value(id)
+        .or_else(|| models.get_key_value(raw_model))
+        .or_else(|| {
+            let mut matches = models.iter().filter(|(key, _)| {
+                key.eq_ignore_ascii_case(id) || key.eq_ignore_ascii_case(raw_model)
+            });
+            let found = matches.next()?;
+            matches.next().is_none().then_some(found)
+        })?;
+    if (!entry.id.is_empty() && !entry.id.eq_ignore_ascii_case(key))
+        || !reference_model_is_owned(namespace, key)
+        || entry.modalities.as_ref().is_some_and(|modalities| {
+            !modalities.output.is_empty() && !modalities.output.iter().any(|kind| kind == "text")
+        })
+    {
+        return None;
+    }
+    entry
+        .cost
+        .as_ref()?
+        .reference_rates(namespace == "anthropic", bundled_context)
+}
+
+fn reference_model_is_owned(namespace: &str, id: &str) -> bool {
+    let id = id.to_ascii_lowercase();
+    let prefixes: &[&str] = match namespace {
+        "alibaba" | "alibaba-cn" => &["qwen", "qwq", "qvq", "tongyi-"],
+        "mistral" => &[
+            "mistral-",
+            "ministral-",
+            "magistral-",
+            "codestral-",
+            "devstral-",
+            "pixtral-",
+            "voxtral-",
+            "open-mistral-",
+            "open-mixtral-",
+        ],
+        "byteplus" | "volcengine" => &["seed-", "doubao-", "dola-seed-"],
+        "tencent-tokenhub" => &["hy3", "hy4", "hunyuan"],
+        "amazon-bedrock" => {
+            return id.starts_with("amazon.nova-")
+                || id
+                    .split_once('.')
+                    .is_some_and(|(_, id)| id.starts_with("amazon.nova-"));
+        }
+        "nvidia" => &[
+            "nvidia/nemotron-",
+            "nvidia/llama-3.1-nemotron-",
+            "nemotron-",
+        ],
+        "sensenova" => &["sensenova-"],
+        _ => return true,
+    };
+    prefixes.iter().any(|prefix| id.starts_with(prefix))
+}
+
+fn reference_catalog(
+    data_dir: &Path,
+    fetch: impl FnOnce() -> Option<CatalogFetch>,
+) -> Option<BTreeMap<String, CatalogProvider>> {
+    let parse = |body: &str| {
+        let providers: BTreeMap<String, CatalogProvider> = serde_json::from_str(body).ok()?;
+        validate_unique_provider_namespaces(&providers).ok()?;
+        (!providers.is_empty()).then_some(providers)
+    };
+    let mut previous = None;
+    for kind in [CatalogCacheKind::Prices, CatalogCacheKind::Models] {
+        if let Some(cached) = read_cache(data_dir, kind) {
+            if let Some(providers) = parse(&cached.body) {
+                if cached.fresh {
+                    return Some(providers);
+                }
+                previous = previous.or(Some(providers));
+            }
+        }
+    }
+    if let Some(fresh) = fetch() {
+        if let Some(providers) = parse(&fresh.body) {
+            let accepted = commit_cache_if_preserves(
+                data_dir,
+                CatalogCacheKind::Prices,
+                &fresh.body,
+                &fresh.observation_id,
+            );
+            if accepted == Ok(true) || previous.is_none() {
+                return Some(providers);
+            }
+        }
+    }
+    previous
+}
+
 fn suggest_from_providers(
     providers: &BTreeMap<String, CatalogProvider>,
     provider_id: Option<&str>,
@@ -697,19 +1075,9 @@ fn find_in_provider(
         let Some(cost) = model.cost.as_ref() else {
             return Ok(None);
         };
-        let Some(input) = cost.input else {
+        let Some(price) = cost.rates(1.0)? else {
             return Ok(None);
         };
-        let Some(output) = cost.output else {
-            return Ok(None);
-        };
-        let Some(cache_read) = cost.cache_read else {
-            return Ok(None);
-        };
-        // A catalog without a distinct cache-write class still charges those
-        // prompt tokens at the standard input rate. Preserve explicit rates,
-        // and never convert an omitted rate into a free zero.
-        let cache_write = cost.cache_write.unwrap_or(input);
         return Ok(Some(ModelPriceSuggestionView {
             model_id: if model.id.is_empty() {
                 model_key.clone()
@@ -734,11 +1102,11 @@ fn find_in_provider(
             source: "models.dev".to_owned(),
             catalog_source: String::new(),
             fetched_at_ms,
-            input_per_mtok: usd_per_mtok_to_micros(input)?,
-            output_per_mtok: usd_per_mtok_to_micros(output)?,
-            cache_read_per_mtok: usd_per_mtok_to_micros(cache_read)?,
-            cache_write_per_mtok: usd_per_mtok_to_micros(cache_write)?,
-            reasoning_per_mtok: cost.reasoning.map(usd_per_mtok_to_micros).transpose()?,
+            input_per_mtok: price.input_per_mtok,
+            output_per_mtok: price.output_per_mtok,
+            cache_read_per_mtok: price.cache_read_per_mtok,
+            cache_write_per_mtok: price.cache_write_per_mtok,
+            reasoning_per_mtok: price.reasoning_per_mtok,
         }));
     }
     Ok(None)
@@ -1014,9 +1382,14 @@ fn commit_cache_if_preserves(
     Ok(false)
 }
 
-fn fetch_catalog(
-    egress: &token_station_cli::config::EgressConfig,
-    secrets: &token_station_cli::secrets::SecretStore,
+fn fetch_catalog(egress: &EgressConfig, secrets: &SecretStore) -> Result<CatalogFetch, String> {
+    fetch_catalog_reusing(egress, secrets, FETCH_COALESCE_TTL)
+}
+
+fn fetch_catalog_reusing(
+    egress: &EgressConfig,
+    secrets: &SecretStore,
+    max_age: Duration,
 ) -> Result<CatalogFetch, String> {
     // Hold one short-lived shared state lock through the network request. A
     // concurrent caller waits in its spawn_blocking worker and then reuses the
@@ -1026,9 +1399,10 @@ fn fetch_catalog(
         .get_or_init(|| Mutex::new(None))
         .lock()
         .map_err(|_| "Public catalog fetch state is poisoned".to_owned())?;
-    if let Some(previous) = shared.as_ref().filter(|previous| {
-        previous.egress == *egress && previous.completed_at.elapsed() <= FETCH_COALESCE_TTL
-    }) {
+    if let Some(previous) = shared
+        .as_ref()
+        .filter(|previous| previous.egress == *egress && previous.completed_at.elapsed() <= max_age)
+    {
         return previous.result.clone();
     }
     let result = fetch_catalog_uncached(egress, secrets).map(|body| CatalogFetch {
@@ -1132,7 +1506,13 @@ mod tests {
           "gpt-5": {
             "id": "gpt-5",
             "name": "GPT-5",
-            "cost": {"input": 1.25, "output": 10, "cache_read": 0.125}
+            "cost": {
+              "input": 1.25, "output": 10, "cache_read": 0.125,
+              "tiers": [
+                {"tier":{"type":"context","size":100}, "input":2, "cache_read":0},
+                {"tier":{"type":"batch","size":200}, "input":5}
+              ]
+            }
           }
         }
       },
@@ -1153,6 +1533,367 @@ mod tests {
         }
       }
     }"#;
+
+    #[test]
+    fn local_reference_prices_use_one_hour_rates_for_seeded_desktop_prices() {
+        let data_dir = std::env::temp_dir().join(format!(
+            "ts-reference-seeded-prices-{:016x}",
+            getrandom::u64().unwrap()
+        ));
+        let draft = crate::config_draft::template(&data_dir, &data_dir.join("plugins"));
+        let configured: PriceTable = serde_json::from_value(draft["pricing"].clone()).unwrap();
+        let model = "claude-opus-4-8";
+        let rates = local_reference_prices(&data_dir, &configured, BTreeSet::from([model]), None);
+        let usage = token_station_protocol::Usage {
+            input_tokens: 10_000,
+            cache_write_tokens: 10_000,
+            cache_write_1h_tokens: 10_000,
+            ..Default::default()
+        };
+        assert_eq!(rates[model].cost_micros(&usage), Some(100_000));
+
+        let explicit_zero = configured
+            .next_with_model(model, ModelPrice::default())
+            .unwrap();
+        let rates =
+            local_reference_prices(&data_dir, &explicit_zero, BTreeSet::from([model]), None);
+        assert_eq!(rates[model].cost_micros(&usage), Some(0));
+    }
+
+    #[test]
+    fn local_reference_prices_keep_bundled_context_when_the_live_cost_has_no_tiers() {
+        let data_dir = std::env::temp_dir().join(format!(
+            "ts-reference-missing-tiers-{:016x}",
+            getrandom::u64().unwrap()
+        ));
+        let fixture = br#"{
+            "openai": {"models": {
+                "gpt-6.2-astra": {"cost":{"input":10,"output":41,"cache_read":0.5}},
+                "gpt-6.2-sol": {"cost":{"input":2,"output":10,"cache_read":0.1}},
+                "gpt-6.1-sol": {"cost":{"input":2,"output":10,"cache_read":0.1,
+                    "tiers":[{"tier":{"type":"context","size":300000},"input":5}]}}
+            }}
+        }"#;
+        write_cache(&data_dir, CatalogCacheKind::Prices, fixture).unwrap();
+        let rates = local_reference_prices(
+            &data_dir,
+            &PriceTable::default(),
+            BTreeSet::from(["gpt-6.2-astra", "openai/gpt-6.2-sol", "gpt-6.1-sol"]),
+            None,
+        );
+        fs::remove_dir_all(data_dir).unwrap();
+        let mut usage = token_station_protocol::Usage {
+            input_tokens: 272_000,
+            output_tokens: 1_000,
+            cache_read_tokens: 200_000,
+            ..Default::default()
+        };
+        assert_eq!(rates["gpt-6.2-astra"].cost_micros(&usage), Some(861_000));
+        usage.input_tokens += 1;
+        assert_eq!(rates["gpt-6.2-astra"].cost_micros(&usage), Some(1_372_016));
+        assert_eq!(
+            rates["openai/gpt-6.2-sol"].cost_micros(&usage),
+            Some(343_004)
+        );
+        assert_eq!(
+            rates["gpt-6.1-sol"]
+                .context_tiers
+                .keys()
+                .copied()
+                .collect::<Vec<_>>(),
+            [300_000]
+        );
+    }
+
+    #[test]
+    fn local_reference_prices_fill_only_missing_live_context_rates() {
+        let data_dir = std::env::temp_dir().join(format!(
+            "ts-reference-incomplete-tier-{:016x}",
+            getrandom::u64().unwrap()
+        ));
+        let fixture = br#"{
+            "openai": {"models": {
+                "gpt-6.2-astra": {"cost":{"input":8,"output":40,"cache_read":0.4,
+                    "tiers":[{"tier":{"type":"context","size":272000},"output":60}]}},
+                "gpt-6.2-sol": {"cost":{"input":2,"output":10,"cache_read":0.1,
+                    "tiers":[{"tier":{"type":"context","size":272000},"input":0,"output":11}]}}
+            }}
+        }"#;
+        write_cache(&data_dir, CatalogCacheKind::Prices, fixture).unwrap();
+        let prices = local_reference_prices(
+            &data_dir,
+            &PriceTable::default(),
+            BTreeSet::from(["gpt-6.2-astra", "gpt-6.2-sol"]),
+            None,
+        );
+        fs::remove_dir_all(data_dir).unwrap();
+        let usage = token_station_protocol::Usage {
+            input_tokens: 300_000,
+            output_tokens: 100_000,
+            ..Default::default()
+        };
+        assert_eq!(
+            prices["gpt-6.2-astra"].cost_micros(&usage),
+            Some(10_800_000)
+        );
+        assert_eq!(prices["gpt-6.2-sol"].cost_micros(&usage), Some(1_100_000));
+        assert_eq!(
+            prices["gpt-6.2-sol"].context_tiers[&272_000]
+                .price
+                .cache_read_per_mtok,
+            200_000
+        );
+    }
+
+    #[test]
+    fn local_reference_prices_restore_missing_later_context_tiers() {
+        let data_dir = std::env::temp_dir().join(format!(
+            "ts-reference-missing-late-tiers-{:016x}",
+            getrandom::u64().unwrap()
+        ));
+        let fixture = br#"{
+            "alibaba": {"models": {
+                "qwen3-coder-flash": {"cost":{"input":0.3,"output":1.5,"cache_read":0.06,
+                    "tiers":[{"tier":{"type":"context","size":32000},"input":0.5,"output":2.5,"cache_read":0}]}}
+            }},
+            "alibaba-cn": {"models": {
+                "qwen3-coder-flash": {"cost":{"input":0.144,"output":0.574,"cache_read":0.0288,
+                    "tiers":[
+                        {"tier":{"type":"context","size":32000},"input":0.216,"output":0.861},
+                        {"tier":{"type":"context","size":256000},"input":0.75,"output":4}
+                    ]}}
+            }}
+        }"#;
+        write_cache(&data_dir, CatalogCacheKind::Prices, fixture).unwrap();
+        let model = "alibaba/qwen3-coder-flash";
+        let regional_model = "alibaba-cn/qwen3-coder-flash";
+        let prices = local_reference_prices(
+            &data_dir,
+            &PriceTable::default(),
+            BTreeSet::from([model, regional_model]),
+            None,
+        );
+        fs::remove_dir_all(data_dir).unwrap();
+        let price = &prices[model];
+        assert_eq!(price.context_tiers[&32_000].price.cache_read_per_mtok, 0);
+        let mut usage = token_station_protocol::Usage {
+            input_tokens: 300_000,
+            output_tokens: 100_000,
+            ..Default::default()
+        };
+        assert_eq!(price.cost_micros(&usage), Some(1_440_000));
+        assert_eq!(prices[regional_model].cost_micros(&usage), Some(625_000));
+        usage.input_tokens = 200_000;
+        assert_eq!(price.cost_micros(&usage), Some(560_000));
+        assert_eq!(prices[regional_model].cost_micros(&usage), Some(215_200));
+    }
+
+    #[test]
+    fn local_reference_prices_restore_earlier_context_tiers_from_a_shared_schedule() {
+        let data_dir = std::env::temp_dir().join(format!(
+            "ts-reference-missing-early-tiers-{:016x}",
+            getrandom::u64().unwrap()
+        ));
+        let fixture = br#"{
+            "alibaba": {"models": {
+                "qwen3-coder-flash": {"cost":{"input":0.3,"output":1.5,"cache_read":0.06,
+                    "tiers":[{"tier":{"type":"context","size":256000},"input":1.7,"output":9.6}]}}
+            }}
+        }"#;
+        write_cache(&data_dir, CatalogCacheKind::Prices, fixture).unwrap();
+        let model = "alibaba/qwen3-coder-flash";
+        let prices = local_reference_prices(
+            &data_dir,
+            &PriceTable::default(),
+            BTreeSet::from([model]),
+            None,
+        );
+        fs::remove_dir_all(data_dir).unwrap();
+        let price = &prices[model];
+        let mut usage = token_station_protocol::Usage {
+            input_tokens: 100_000,
+            output_tokens: 100_000,
+            ..Default::default()
+        };
+        assert_eq!(price.cost_micros(&usage), Some(300_000));
+        usage.input_tokens = 300_000;
+        assert_eq!(price.cost_micros(&usage), Some(1_470_000));
+    }
+
+    #[test]
+    fn local_reference_prices_require_exact_ids_and_prefer_explicit_generic_rates() {
+        let nonce = getrandom::u64().unwrap();
+        let data_dir = std::env::temp_dir().join(format!("ts-local-reference-prices-{nonce:016x}"));
+        write_cache(&data_dir, CatalogCacheKind::Prices, CATALOG.as_bytes()).unwrap();
+        let configured = PriceTable {
+            models: BTreeMap::from([
+                ("gpt-6.1-sol".into(), ModelPrice::default()),
+                ("relay/gpt-6.2-sol".into(), ModelPrice::default()),
+            ]),
+            ..Default::default()
+        };
+        let prices = local_reference_prices(
+            &data_dir,
+            &configured,
+            BTreeSet::from([
+                "gpt-6.1-sol",
+                "gpt-6.2-sol",
+                "gpt-6.2-astra",
+                "codex-auto-review",
+                "gpt-6.2-sol-fast",
+                "relay/gpt-6.2-sol",
+                "gpt-5",
+                "gpt-5-2099-01-01",
+                "claude-sonnet-4-6",
+            ]),
+            None,
+        );
+        assert_eq!(prices["gpt-6.1-sol"].base.price, ModelPrice::default());
+        assert!(prices["gpt-6.1-sol"].context_tiers.is_empty());
+        assert_eq!(
+            prices["gpt-6.2-sol"].base.price.cache_read_per_mtok,
+            100_000
+        );
+        assert_eq!(prices["gpt-5"].base.price.output_per_mtok, 10_000_000);
+        let context_tiers = &prices["gpt-5"].context_tiers;
+        assert_eq!(context_tiers.len(), 1);
+        assert_eq!(context_tiers[&100].price.input_per_mtok, 2_000_000);
+        assert_eq!(context_tiers[&100].price.output_per_mtok, 10_000_000);
+        assert_eq!(context_tiers[&100].price.cache_read_per_mtok, 0);
+        assert!(!context_tiers[&100].missing_cache_read_rate);
+        let astra = &prices["gpt-6.2-astra"];
+        assert_eq!(astra.base.price.input_per_mtok, 8_000_000);
+        let mut usage = token_station_protocol::Usage {
+            input_tokens: 272_000,
+            output_tokens: 1_000,
+            cache_read_tokens: 200_000,
+            ..Default::default()
+        };
+        assert_eq!(astra.cost_micros(&usage), Some(696_000));
+        usage.input_tokens += 1;
+        assert_eq!(astra.cost_micros(&usage), Some(1_372_016));
+        assert_eq!(
+            prices["claude-sonnet-4-6"]
+                .base
+                .price
+                .cache_write_1h_per_mtok,
+            Some(6_000_000)
+        );
+        assert!(!prices.contains_key("gpt-6.2-sol-fast"));
+        assert!(!prices.contains_key("codex-auto-review"));
+        assert!(!prices.contains_key("gpt-5-2099-01-01"));
+        assert!(!prices.contains_key("relay/gpt-6.2-sol"));
+        fs::remove_dir_all(data_dir).unwrap();
+    }
+
+    #[test]
+    fn mainstream_text_model_prices_are_available_without_network_or_cache() {
+        let models = BTreeSet::from([
+            "gpt-6.2-astra",
+            "claude-sonnet-5-5",
+            "gemini-4-neon",
+            "grok-4.7",
+            "deepseek-v4-pro",
+            "qwen4-max",
+            "kimi-k3.1-pro",
+            "glm-5.4",
+            "minimax-m3.1-flash",
+            "mistral-large-4",
+            "muse-spark-1.3",
+            "command-a-reasoning-08-2025",
+            "sonar-pro",
+            "mimo-v2.6-pro",
+            "step-5",
+            "doubao-seed-2-1-pro-260915",
+            "hy4",
+            "nova-2-pro-v1",
+            "LongCat-2.5",
+        ]);
+        let empty = std::env::temp_dir().join(format!(
+            "ts-offline-prices-{:016x}",
+            getrandom::u64().unwrap()
+        ));
+        let prices = local_reference_prices(&empty, &PriceTable::default(), models.clone(), None);
+        for model in models {
+            assert!(
+                prices.contains_key(model),
+                "missing offline price for {model}"
+            );
+        }
+        let cohere = &prices["command-a-reasoning-08-2025"];
+        let mut usage = token_station_protocol::Usage {
+            input_tokens: 1_000_000,
+            output_tokens: 1_000_000,
+            ..Default::default()
+        };
+        assert_eq!(cohere.cost_micros(&usage), Some(12_500_000));
+        usage.cache_read_tokens = 1;
+        assert_eq!(cohere.cost_micros(&usage), None);
+    }
+
+    #[test]
+    fn mainstream_prices_prefer_live_developer_rates_and_respect_regional_scope() {
+        let nonce = getrandom::u64().unwrap();
+        let dir = std::env::temp_dir().join(format!("ts-reference-model-scope-{nonce:016x}"));
+        let fixture = br#"{
+            "alibaba":{"models":{
+                "qwen4-max":{"cost":{"input":3.25,"output":7}},
+                "kimi-k3.1-pro":{"cost":{"input":99,"output":99}}
+            }},
+            "alibaba-cn":{"models":{"qwen4-max":{"cost":{"input":4,"output":8}}}},
+            "openai":{"models":{"shared-test":{"cost":{"input":1,"output":1}}}},
+            "google":{"models":{"shared-test":{"cost":{"input":1,"output":1}}}},
+            "relay":{"models":{"relay-only":{"cost":{"input":1,"output":1}}}}
+        }"#;
+        write_cache(&dir, CatalogCacheKind::Prices, fixture).unwrap();
+        let prices = local_reference_prices(
+            &dir,
+            &PriceTable::default(),
+            BTreeSet::from([
+                "qwen4-max",
+                "alibaba-cn/qwen4-max",
+                "alibaba/kimi-k3.1-pro",
+                "kimi-k3.1-pro",
+                "shared-test",
+                "relay-only",
+            ]),
+            None,
+        );
+        assert_eq!(prices["qwen4-max"].base.price.input_per_mtok, 3_250_000);
+        assert_eq!(
+            prices["alibaba-cn/qwen4-max"].base.price.input_per_mtok,
+            4_000_000
+        );
+        assert!(prices.contains_key("kimi-k3.1-pro"));
+        assert!(!prices.contains_key("alibaba/kimi-k3.1-pro"));
+        assert!(!prices.contains_key("shared-test"));
+        assert!(!prices.contains_key("relay-only"));
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn reference_catalog_populates_the_shared_cache_only_when_needed() {
+        let nonce = getrandom::u64().unwrap();
+        let data_dir = std::env::temp_dir().join(format!("ts-reference-catalog-{nonce:016x}"));
+        let when_missing = reference_catalog(&data_dir, || {
+            Some(CatalogFetch {
+                body: CATALOG.to_owned(),
+                observation_id: "fixture".to_owned(),
+            })
+        })
+        .unwrap();
+        assert!(when_missing["openai"].models.contains_key("gpt-5"));
+        let from_cache =
+            reference_catalog(&data_dir, || panic!("a fresh catalog needs no refresh")).unwrap();
+        assert!(from_cache["openai"].models.contains_key("gpt-5"));
+        fs::File::open(cache_path(&data_dir, CatalogCacheKind::Prices))
+            .unwrap()
+            .set_modified(UNIX_EPOCH)
+            .unwrap();
+        let stale_offline = reference_catalog(&data_dir, || None).unwrap();
+        assert!(stale_offline["openai"].models.contains_key("gpt-5"));
+        fs::remove_dir_all(data_dir).unwrap();
+    }
 
     #[test]
     fn maps_desktop_regional_presets_to_current_catalog_namespaces() {

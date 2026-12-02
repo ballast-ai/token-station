@@ -7534,6 +7534,84 @@ fn model_price_edits_append_versions_and_never_revalue_historical_receipts() {
 }
 
 #[test]
+fn same_amount_manual_price_persists_with_its_equivalent_cache_rate() {
+    let root = scratch_home("manual-seed-price");
+    let config_path = root.join("token-station.json");
+    let mut inner = AppInner::new(config_path.clone(), gateway_template_for_test(&root), None);
+    inner.save_draft().unwrap();
+    let data_dir = inner.data_dir();
+    let table = ClientConfig::load(&config_path).unwrap().pricing;
+    let model = "claude-opus-4-8";
+    let seed = table.models[model];
+    let app = tauri::test::mock_app();
+    app.manage(AppStateManaged(Mutex::new(inner)));
+
+    let manual = set_model_price(
+        app.state(),
+        model.to_owned(),
+        seed.input_per_mtok,
+        seed.output_per_mtok,
+        seed.cache_read_per_mtok,
+        seed.cache_write_per_mtok,
+        seed.reasoning_per_mtok,
+        table.version,
+        seed.cache_write_5m_per_mtok,
+        seed.cache_write_1h_per_mtok,
+    )
+    .unwrap();
+    let stored = ClientConfig::load(&config_path).unwrap().pricing;
+    assert_eq!(stored.models[model], manual.models[model]);
+    assert_eq!(
+        stored.models[model].cache_write_1h_per_mtok,
+        Some(seed.cache_write_per_mtok)
+    );
+    let usage = token_station_protocol::Usage {
+        input_tokens: 10_000,
+        cache_write_tokens: 10_000,
+        cache_write_1h_tokens: 10_000,
+        ..Default::default()
+    };
+    assert_eq!(
+        stored.models[model].cost_micros(&usage),
+        seed.cost_micros(&usage)
+    );
+    assert_eq!(
+        stored.models[model].uniform_cache_write_rate(),
+        seed.uniform_cache_write_rate()
+    );
+    let local_cost = |table: &PriceTable| {
+        pricing_catalog::local_reference_prices(&data_dir, table, BTreeSet::from([model]), None)
+            [model]
+            .cost_micros(&usage)
+    };
+    assert_eq!(local_cost(&stored), Some(62_500));
+
+    let state = app.state::<AppStateManaged>();
+    let mut inner = state.0.lock().unwrap();
+    let candidate = stored
+        .next_with_model(
+            model,
+            ModelPrice {
+                cache_write_5m_per_mtok: Some(seed.cache_write_per_mtok),
+                ..stored.models[model]
+            },
+        )
+        .unwrap();
+    // Inspect the durable price after ownership preparation and before the
+    // equal-rate candidate reaches the atomic configuration save.
+    let error = crate::price_sync::mark_manual(&mut inner, model, false, |_| {
+        let durable = ClientConfig::load(&config_path).unwrap().pricing;
+        assert_eq!(durable, stored);
+        assert_eq!(local_cost(&candidate), Some(62_500));
+        assert_eq!(local_cost(&durable), Some(62_500));
+        Err("Interrupted before publishing the price table.".to_owned())
+    })
+    .unwrap_err();
+    assert!(error.contains("Interrupted before publishing"));
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn manual_price_transaction_restores_ownership_and_draft_on_failed_save() {
     for deleted in [false, true] {
         let root = scratch_home("manual-price-transaction-failure");

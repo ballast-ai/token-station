@@ -1,24 +1,31 @@
 import { upstreamDisplayName } from "../providerPresentation";
 import type { ProviderView } from "../api";
-import { useCallback, useEffect, useMemo, useRef, useState, type KeyboardEvent } from "react";
+import { useCallback, useEffect, useId, useMemo, useRef, useState, type KeyboardEvent } from "react";
 import {
   AgentUiMetadataView,
   AggView,
   BudgetStatus,
   StatsView,
   getAgentBudgets,
+  getLocalUsageSources,
   getStats,
+  getUsageDashboard,
   listAgentRegistry,
+  setLocalUsageSource,
+  type NativeUsageAgent,
+  type UsageSource,
 } from "../api";
 import PageBackButton from "../components/PageBackButton";
 import CompactCombobox from "../components/CompactCombobox";
 import UsageTrendChart, { type UsageTrendRange } from "../components/UsageTrendChart";
+import UsageStackedTrend from "../components/UsageStackedTrend";
 import { useLocalizedCopy, type LocalizedCopy } from "../components/LanguageProvider";
 import { humanizeAppError } from "../errors";
 import { useErrorToast } from "../components/ErrorToast";
-import { RefreshCw, SlidersHorizontal } from "lucide-react";
+import { Database, RefreshCw, SlidersHorizontal } from "lucide-react";
 import { cacheMetric, costCoverage, formatUsd, tokenMetric, formatUsageValue, usageCoverageLabel, type TokenMetricKey, type CacheMetricKey } from "../usagePresentation";
 import { Button } from "../components/ui/button";
+import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle, DialogTrigger } from "../components/ui/dialog";
 
 export function formatBudgetAmount(micros: number): string {
   if (micros === 0) return "0.00";
@@ -28,6 +35,12 @@ export function formatBudgetAmount(micros: number): string {
 }
 
 type GroupValue = "agent" | "upstream" | "model" | "status" | "engine" | "fallback";
+const NATIVE_USAGE_AGENTS: { id: NativeUsageAgent; label: string }[] = [
+  { id: "codex", label: "Codex" },
+  { id: "claude-code", label: "Claude Code" },
+  { id: "grok-build", label: "Grok Build" },
+  { id: "antigravity", label: "Antigravity" },
+];
 
 const EMPTY_AGG: AggView = {
   requests: 0,
@@ -45,6 +58,8 @@ const EMPTY_AGG: AggView = {
   unpriced_requests: 0,
 };
 
+type ModelInteraction = { model: string; kind: "pointer" | "focus" };
+
 function compact(value: number, locale: string, digits = 1): string {
   return new Intl.NumberFormat(locale, {
     notation: "compact",
@@ -52,13 +67,22 @@ function compact(value: number, locale: string, digits = 1): string {
   }).format(value);
 }
 
-function cost(micros: number | null): string {
-  return formatUsd(micros);
+function overviewTokenCount(value: number, locale: string): string {
+  if (value < 1_000_000) return value.toLocaleString(locale);
+  const millions = (value / 1_000_000).toLocaleString(locale, { maximumFractionDigits: 2 });
+  return `${millions}M`;
+}
+
+function usageCost(aggregate: AggView): string {
+  const micros = aggregate.cost_micros;
+  const estimated = micros != null && (aggregate.estimated_cost_requests ?? 0) > 0;
+  return (estimated ? "≈ " : "") + formatUsd(micros, estimated && micros >= 10_000);
 }
 
 function successRate(aggregate: AggView): string {
-  if (!aggregate.requests) return "—";
-  return `${(((aggregate.requests - aggregate.errors) / aggregate.requests) * 100).toFixed(1)}%`;
+  const gatewayRequests = aggregate.requests - (aggregate.local_session_requests ?? 0);
+  if (!gatewayRequests) return "—";
+  return `${(((gatewayRequests - aggregate.errors) / gatewayRequests) * 100).toFixed(1)}%`;
 }
 
 function cacheRate(aggregate: AggView): string {
@@ -72,6 +96,9 @@ function latency(ms: number): string {
 }
 
 function groupDisplayName(name: string, group: GroupValue, copy: LocalizedCopy): string {
+  if (name === "(unknown-model)") return copy("Unknown model", "模型未知", "模型未知", "モデル不明");
+  if (name === "(unknown-status)") return copy("Unknown status", "状态未知", "狀態未知", "状態不明");
+  if (name === "(local-session)") return copy("Local sessions", "本机会话", "本機工作階段", "ローカルセッション");
   if (name !== "(unrouted)") return name;
   if (group === "agent") {
     return copy("Model test", "模型测试", "模型測試", "モデルテスト");
@@ -124,13 +151,11 @@ function budgetWarning(
   return parts.join(" · ");
 }
 
-function ToneIcon({ type }: { type: "token" | "request" | "cost" | "success" | "latency" }) {
+function ToneIcon({ type }: { type: "token" | "request" | "cost" }) {
   const paths = {
     token: <path d="M11 2 4.5 11H10l-1 7 6.5-9H10l1-7Z" />,
     request: <><path d="M3 10h4l2-6 3 12 2-6h4" /><path d="M3 18h15" /></>,
     cost: <><circle cx="11" cy="11" r="8" /><path d="M13.8 7.7c-.7-.6-1.6-.9-2.7-.9-1.5 0-2.5.7-2.5 1.8 0 2.8 5.3 1.2 5.3 4 0 1.1-1 2-2.7 2-1.2 0-2.3-.4-3.1-1.1M11 5.2v11.6" /></>,
-    success: <><circle cx="11" cy="11" r="8" /><path d="m7.5 11 2.2 2.2 4.8-5" /></>,
-    latency: <><circle cx="11" cy="11" r="8" /><path d="M11 6v5l3 2" /></>,
   };
   return <svg className={`usage-tone-icon ${type}`} viewBox="0 0 22 22" aria-hidden="true">{paths[type]}</svg>;
 }
@@ -222,9 +247,11 @@ export default function Stats({ onBack, embedded = false, onOpenManagement, prov
   const { language, copy } = useLocalizedCopy();
   const { showError } = useErrorToast();
   const sinceOptions = [
-    { value: "24h", label: copy("Last 24 hours", "近 24 小时", "近 24 小時", "過去 24 時間") },
-    { value: "7d", label: copy("Last 7 days", "近 7 天", "近 7 天", "過去 7 日間") },
-    { value: "30d", label: copy("Last 30 days", "近 30 天", "近 30 天", "過去 30 日間") },
+    embedded
+      ? { value: "today", label: copy("Today", "今天", "今天", "今日") }
+      : { value: "24h", label: copy("Last 24 hours", "近 24 小时", "近 24 小時", "過去 24 時間") },
+    { value: embedded ? "calendar-7d" : "7d", label: copy("Last 7 days", "近 7 天", "近 7 天", "過去 7 日間") },
+    { value: embedded ? "calendar-30d" : "30d", label: copy("Last 30 days", "近 30 天", "近 30 天", "過去 30 日間") },
     { value: "all", label: copy("All time", "全部历史", "全部歷史", "すべての履歴") },
   ];
   const groups: Array<{ value: GroupValue; label: string; shortLabel: string }> = [
@@ -238,26 +265,44 @@ export default function Stats({ onBack, embedded = false, onOpenManagement, prov
     { value: "engine", label: copy("By engine", "按引擎", "按引擎", "エンジンごと"), shortLabel: copy("Engine", "引擎", "引擎", "エンジン") },
     { value: "fallback", label: copy("By fallback reason", "按回退原因", "按回退原因", "フォールバック理由ごと"), shortLabel: copy("Fallback", "回退原因", "回退原因", "フォールバック") },
   ];
-  const [since, setSince] = useState("24h");
-  const [activeGroup, setActiveGroup] = useState<GroupValue>("agent");
+  const [since, setSince] = useState(embedded ? "today" : "24h");
+  const [activeGroup, setActiveGroup] = useState<GroupValue>(embedded ? "model" : "agent");
   const [agentFilter, setAgentFilter] = useState("");
   const [upstreamFilter, setUpstreamFilter] = useState("");
   const [modelFilter, setModelFilter] = useState("");
+  const [source, setSource] = useState<UsageSource>("combined");
+  const [nativeSources, setNativeSources] = useState<NativeUsageAgent[] | null>(null);
+  const [savingSource, setSavingSource] = useState(false);
+  const [sourceError, setSourceError] = useState("");
   const [refreshInterval, setRefreshInterval] = useState(0);
   const [filtersOpen, setFiltersOpen] = useState(false);
-  const [data, setData] = useState<StatsView | null>(null);
+  const [lastData, setData] = useState<StatsView | null>(null);
   const [trend, setTrend] = useState<StatsView | null>(null);
+  const [trendAsOfMs, setTrendAsOfMs] = useState(Date.now);
   const [upstreams, setUpstreams] = useState<string[]>([]);
   const [models, setModels] = useState<string[]>([]);
-  const [err, setErr] = useState("");
-  const [loading, setLoading] = useState(true);
+  const [modelAgents, setModelAgents] = useState<Record<string, string[]>>({});
+  const [agentTrend, setAgentTrend] = useState<[number, string, number][]>([]);
+  const [modelTrend, setModelTrend] = useState<[number, string, number][]>([]);
+  const [modelInteraction, setModelInteraction] = useState<ModelInteraction | null>(null);
+  const [loadedDashboardKey, setLoadedDashboardKey] = useState("");
+  const [sourceRevision, setSourceRevision] = useState(0);
+  const modelShareId = useId();
+  const [codexHistoryPartial, setCodexHistoryPartial] = useState(false);
+  const [claudeHistoryPartial, setClaudeHistoryPartial] = useState(false);
+  const [antigravityHistoryPartial, setAntigravityHistoryPartial] = useState(false);
+  const [claudeLegacyCorrelationPartial, setClaudeLegacyCorrelationPartial] = useState(false);
+  const [failure, setFailure] = useState<{ key: string; message: string } | null>(null);
   const [refreshing, setRefreshing] = useState(false);
+  const refreshButton = useRef<HTMLButtonElement>(null);
+  const retryButton = useRef<HTMLButtonElement>(null);
   const requestGeneration = useRef(0);
   const dashboardInFlight = useRef(false);
   const dashboardQueued = useRef(false);
   const activeDashboardKey = useRef("");
+  const currentDashboardKey = useRef("");
   const dashboardMounted = useRef(true);
-  const latestDashboardLoader = useRef<(background?: boolean) => Promise<void>>(async () => undefined);
+  const latestDashboardLoader = useRef<() => Promise<void>>(async () => undefined);
 
   const handleGroupKeyDown = (event: KeyboardEvent<HTMLButtonElement>, index: number) => {
     let nextIndex: number | null = null;
@@ -296,14 +341,20 @@ export default function Stats({ onBack, embedded = false, onOpenManagement, prov
       .catch((error) => showError(humanizeAppError(error), "usage-budget-status"));
   }, [showError]);
 
-  const loadDashboard = useCallback(async (background = false) => {
-    const requestKey = JSON.stringify([
-      since,
-      activeGroup,
-      agentFilter,
-      upstreamFilter,
-      modelFilter,
-    ]);
+  useEffect(() => {
+    if (!embedded) return;
+    let cancelled = false;
+    getLocalUsageSources().then((sources) => {
+      if (!cancelled) setNativeSources(sources);
+    }).catch((error) => {
+      if (!cancelled) showError(humanizeAppError(error), "usage-local-sources");
+    });
+    return () => { cancelled = true; };
+  }, [embedded, showError]);
+
+  const requestKey = JSON.stringify([since, activeGroup, agentFilter, upstreamFilter, modelFilter, source, sourceRevision]);
+  currentDashboardKey.current = requestKey;
+  const loadDashboard = useCallback(async () => {
     if (dashboardInFlight.current) {
       dashboardQueued.current = true;
       if (requestKey !== activeDashboardKey.current) requestGeneration.current += 1;
@@ -312,11 +363,44 @@ export default function Stats({ onBack, embedded = false, onOpenManagement, prov
     const generation = ++requestGeneration.current;
     dashboardInFlight.current = true;
     activeDashboardKey.current = requestKey;
-    if (background || data) setRefreshing(true);
-    else setLoading(true);
-    setErr("");
-    const trendBy = since === "24h" ? "hour" : "day";
+    setRefreshing(true);
+    const requestStartedAt = Date.now();
+    const finishReport = (asOfMs: number) => {
+      if (document.activeElement === retryButton.current) refreshButton.current?.focus();
+      setTrendAsOfMs(Number.isFinite(new Date(asOfMs).getTime()) ? asOfMs : requestStartedAt);
+      setFailure(null);
+    };
+    const isCurrent = () => dashboardMounted.current
+      && generation === requestGeneration.current && currentDashboardKey.current === requestKey;
+    const trendBy = since === "24h" || since === "today" ? "hour" : "day";
     try {
+      if (embedded) {
+        const next = await getUsageDashboard({
+          since, group_by: activeGroup, source, agent_id: agentFilter || null,
+          upstream: upstreamFilter || null, model: modelFilter || null,
+        });
+        if (!isCurrent()) return;
+        finishReport(next.report_as_of_ms ?? requestStartedAt);
+        setData(next.usage);
+        setTrend(next.trend);
+        setUpstreams(next.upstreams);
+        setModels(next.models);
+        setModelAgents(next.model_agents ?? {});
+        setAgentTrend(next.trend_agents ?? []);
+        setModelTrend(next.trend_models ?? []);
+        setLoadedDashboardKey(requestKey);
+        setCodexHistoryPartial(next.codex_history_partial === true);
+        setClaudeHistoryPartial(next.claude_history_partial === true);
+        setAntigravityHistoryPartial(next.antigravity_history_partial === true);
+        setClaudeLegacyCorrelationPartial(next.claude_legacy_correlation_partial === true);
+        if (upstreamFilter && !next.upstreams.includes(upstreamFilter)) {
+          setUpstreamFilter("");
+          setModelFilter("");
+        } else if (modelFilter && !next.models.includes(modelFilter)) {
+          setModelFilter("");
+        }
+        return;
+      }
       const settled = await Promise.allSettled([
         getStats(since, activeGroup, agentFilter || null, null, upstreamFilter || null, modelFilter || null),
         getStats(since, trendBy, agentFilter || null, null, upstreamFilter || null, modelFilter || null),
@@ -330,13 +414,15 @@ export default function Stats({ onBack, embedded = false, onOpenManagement, prov
       const [nextData, nextTrend, upstreamData, modelData] = settled.map(
         (result) => (result as PromiseFulfilledResult<StatsView>).value,
       );
-      if (!dashboardMounted.current || generation !== requestGeneration.current) return;
+      if (!isCurrent()) return;
+      finishReport(requestStartedAt);
       const nextUpstreams = upstreamData.groups.map(([name]) => name).filter((name) => name !== "(unrouted)");
       const nextModels = modelData.groups.map(([name]) => name).filter((name) => name !== "(unrouted)");
       setData(nextData);
       setTrend(nextTrend);
       setUpstreams(nextUpstreams);
       setModels(nextModels);
+      setLoadedDashboardKey(requestKey);
       if (upstreamFilter && !nextUpstreams.includes(upstreamFilter)) {
         setUpstreamFilter("");
         setModelFilter("");
@@ -344,45 +430,42 @@ export default function Stats({ onBack, embedded = false, onOpenManagement, prov
         setModelFilter("");
       }
     } catch (error) {
-      if (dashboardMounted.current && generation === requestGeneration.current) {
-        const message = humanizeAppError(error);
-        if (background || data) showError(message, "usage-dashboard-refresh");
-        else setErr(message);
-      }
+      if (isCurrent()) setFailure({ key: requestKey, message: humanizeAppError(error) });
     } finally {
-      if (dashboardMounted.current && generation === requestGeneration.current) {
-        setLoading(false);
-        setRefreshing(false);
-      }
+      if (isCurrent()) setRefreshing(false);
       dashboardInFlight.current = false;
       if (dashboardMounted.current && dashboardQueued.current) {
         dashboardQueued.current = false;
         queueMicrotask(() => {
-          if (dashboardMounted.current) void latestDashboardLoader.current(true);
+          if (dashboardMounted.current) void latestDashboardLoader.current();
         });
       }
     }
-  }, [activeGroup, agentFilter, data, modelFilter, showError, since, upstreamFilter]);
+  }, [activeGroup, agentFilter, embedded, modelFilter, requestKey, since, source, upstreamFilter]);
   latestDashboardLoader.current = loadDashboard;
 
   useEffect(() => {
+    setModelInteraction(null);
     void loadDashboard();
-    // `data` only decides whether to show initial or background loading and
-    // must not turn a successful response into a fetch loop.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [activeGroup, agentFilter, modelFilter, since, upstreamFilter]);
+  }, [loadDashboard]);
 
   useEffect(() => {
     if (!refreshInterval) return undefined;
-    const timer = window.setInterval(() => void loadDashboard(true), refreshInterval);
+    const timer = window.setInterval(() => void loadDashboard(), refreshInterval);
     return () => window.clearInterval(timer);
   }, [loadDashboard, refreshInterval]);
 
+  const data = loadedDashboardKey === requestKey ? lastData : null;
+  const err = failure?.key === requestKey ? failure.message : "";
+  const loading = !data && !err;
   const aggregate = data?.total ?? EMPTY_AGG;
-  const totalTokens = tokenMetric(aggregate, "total").value;
+  const tokenTotal = tokenMetric(aggregate, "total");
+  const totalTokens = tokenTotal.value;
   const hasFilters = Boolean(agentFilter || upstreamFilter || modelFilter);
   const displayName = (id: string) =>
-    agents.find((agent) => agent.agent_id === id)?.display_name ?? id;
+    id === "(unrouted)" ? groupDisplayName(id, "agent", copy)
+      : agents.find((agent) => agent.agent_id === id)?.display_name
+      ?? NATIVE_USAGE_AGENTS.find((agent) => agent.id === id)?.label ?? id;
   const selectedBudgets = agentFilter
     ? budgets.filter((budget) => budget.agent_id === agentFilter)
     : budgets;
@@ -390,9 +473,88 @@ export default function Stats({ onBack, embedded = false, onOpenManagement, prov
     ?? copy("Details", "明细", "明細", "詳細");
   const visibleUpstreams = useMemo(() => upstreams, [upstreams]);
   const visibleModels = useMemo(() => models, [models]);
+  const agentOptions = agents.map((agent) => ({ value: agent.agent_id, label: agent.display_name }));
+  for (const agent of NATIVE_USAGE_AGENTS) {
+    if (nativeSources?.includes(agent.id) && !agentOptions.some((option) => option.value === agent.id)) {
+      agentOptions.push({ value: agent.id, label: agent.label });
+    }
+  }
+  const compactModelRanking = embedded && activeGroup === "model";
+  const detailGroups = useMemo(() => compactModelRanking
+    ? [...(data?.groups ?? [])].sort(([, left], [, right]) =>
+      right.input_tokens + right.output_tokens - left.input_tokens - left.output_tokens)
+    : data?.groups ?? [], [compactModelRanking, data]);
+  const modelTones = useMemo(() => new Map(detailGroups.map(([name], index) => [name, index % 6])), [detailGroups]);
+  const hasModelRanking = compactModelRanking && data?.by === "model";
+  const highlightedModel = hasModelRanking ? modelInteraction?.model ?? null : null;
+  const byModelTrend = hasModelRanking && modelTrend.length > 0;
+  const byAgentTrend = !byModelTrend && embedded && since !== "all" && agentTrend.length > 0;
+  const stackedTrend = byModelTrend || byAgentTrend;
+  const shareLabel = copy("Recorded Token share", "已记录 Token 占比", "已記錄 Token 占比", "記録されたトークンの割合");
+  const shareFormat = useMemo(() => new Intl.NumberFormat(language, { style: "percent", maximumFractionDigits: 1 }), [language]);
+
+  const highlight = (model: string, kind: ModelInteraction["kind"]) => {
+    setModelInteraction((current) => current?.model === model && current.kind === kind ? current : { model, kind });
+  };
+  const clearHighlight = (model: string, kind: ModelInteraction["kind"]) => {
+    setModelInteraction((current) => current?.model === model && current.kind === kind ? null : current);
+  };
+
+  async function updateSource(agentId: NativeUsageAgent, enabled: boolean) {
+    setSavingSource(true);
+    setSourceError("");
+    try {
+      const next = await setLocalUsageSource(agentId, enabled);
+      setNativeSources(next);
+      if (!enabled && agentFilter === agentId && !agents.some((agent) => agent.agent_id === agentId)) {
+        setAgentFilter("");
+      }
+      setSourceRevision((revision) => revision + 1);
+    } catch (error) {
+      setSourceError(humanizeAppError(error));
+    } finally {
+      setSavingSource(false);
+    }
+  }
+
+  const trendSection = (
+    <section className="usage-trend-panel">
+      <header>
+        <div>
+          <div>
+            <h2>{stackedTrend ? copy("Token trend", "Token 趋势", "Token 趨勢", "トークンの推移") : copy("Usage trend", "使用趋势", "使用趨勢", "使用トレンド")}</h2>
+            <p>{sinceOptions.find((range) => range.value === since)?.label} · {since === "24h" || since === "today"
+              ? copy("Hourly", "按小时", "按小時", "時間単位")
+              : copy("Daily", "按天", "按天", "日単位")}
+              {byModelTrend && copy(" · By model", " · 按模型", " · 按模型", " · モデル別")}</p>
+          </div>
+        </div>
+        {!stackedTrend && <span className="usage-dual-axis-note">{copy("Left: tokens · Right: cost", "左轴 Token · 右轴成本", "左軸 Token · 右軸成本", "左軸 Token · 右軸コスト")}</span>}
+      </header>
+      {stackedTrend ? <UsageStackedTrend
+        key={byModelTrend ? "model" : "agent"}
+        groups={trend?.groups ?? []}
+        points={byModelTrend ? modelTrend : agentTrend}
+        range={since as UsageTrendRange}
+        nowMs={trendAsOfMs}
+        displayName={byModelTrend ? (name) => groupDisplayName(name, "model", copy) : displayName}
+        modelView={byModelTrend ? { tones: modelTones, highlight: highlightedModel } : undefined}
+      /> : <>
+        <div className="usage-chart-legend">
+        <span><i className="tone-input" />{inputLabel(aggregate, copy)}</span>
+        <span><i className="tone-output" />{copy("Output", "输出", "輸出", "出力")}</span>
+        <span><i className="tone-cache-write" />{copy("Cache write", "缓存写入", "快取寫入", "キャッシュ書き込み")}</span>
+        <span><i className="tone-cache-read" />{copy("Cache hit", "缓存命中", "快取命中", "キャッシュヒット")}</span>
+        <span><i className="tone-cost" />{copy("Cost", "成本", "成本", "コスト")}</span>
+        </div>
+        <UsageTrendChart groups={trend?.groups ?? []} range={since as UsageTrendRange} nowMs={trendAsOfMs} />
+      </>}
+    </section>
+  );
 
   return (
-    <section className={`usage-page ${embedded ? "usage-page-embedded" : ""}`}>
+    <section className={`usage-page ${embedded ? "usage-page-embedded" : ""}`} aria-label={embedded
+      ? copy("Model usage", "模型用量", "模型用量", "モデルの使用量") : undefined}>
       {!embedded && <header className="usage-page-head">
         <div>
           {onBack && <PageBackButton onClick={onBack} />}
@@ -404,6 +566,53 @@ export default function Stats({ onBack, embedded = false, onOpenManagement, prov
         </div>
       </header>}
 
+      {embedded && <div className="usage-dashboard-heading">
+          <h2>{copy("Model usage", "模型用量", "模型用量", "モデルの使用量")}</h2>
+          <div className="usage-dashboard-actions">
+            <div className="usage-segmented" role="group" aria-label={copy("Time range", "时间范围", "時間範圍", "時間範囲")}>
+              {sinceOptions.map((range) => <button type="button" key={range.value}
+                aria-pressed={since === range.value} className={since === range.value ? "active" : ""}
+                onClick={() => setSince(range.value)}>{range.label}</button>)}
+            </div>
+            {nativeSources != null && <>
+              <CompactCombobox
+                ariaLabel={copy("Usage source", "用量来源", "用量來源", "使用量の取得元")}
+                minMenuWidth={176}
+                value={source}
+                options={[
+                  { value: "combined", label: copy("All sources", "全部来源", "全部來源", "すべての取得元") },
+                  { value: "gateway", label: copy("TS gateway", "TS 网关", "TS 閘道", "TS ゲートウェイ") },
+                  { value: "local", label: copy("Local direct", "本机直连", "本機直接接続", "ローカル直接接続") },
+                ]}
+                onChange={(value) => { setSource(value as UsageSource); setUpstreamFilter(""); setModelFilter(""); }}
+              />
+              <Dialog onOpenChange={(open) => { if (open) setSourceError(""); }}>
+                <DialogTrigger asChild>
+                  <Button variant="outline" size="sm" type="button">{copy("Usage source settings", "用量来源设置", "用量來源設定", "使用量の取得元設定")}</Button>
+                </DialogTrigger>
+                <DialogContent closeLabel={copy("Close", "关闭", "關閉", "閉じる")}>
+                  <DialogHeader>
+                    <DialogTitle>{copy("Local session usage", "本机会话用量", "本機工作階段用量", "ローカルセッションの使用量")}</DialogTitle>
+                    <DialogDescription>{copy(
+                      "Read up to 30 days of local usage metadata for the clients you enable.",
+                      "开启后读取最近 30 天的时间、模型和 Token 等用量字段。",
+                      "啟用後讀取最近 30 天的時間、模型和 Token 等用量欄位。",
+                      "有効にしたクライアントから過去 30 日間の使用量メタデータを読み取ります。",
+                    )}</DialogDescription>
+                  </DialogHeader>
+                  {NATIVE_USAGE_AGENTS.map((agent) => (
+                    <label className="usage-source-option" key={agent.id}>
+                      <input type="checkbox" checked={nativeSources.includes(agent.id)} disabled={savingSource}
+                        onChange={(event) => void updateSource(agent.id, event.target.checked)} />
+                      {agent.label}
+                    </label>
+                  ))}
+                  {sourceError && <p role="alert">{sourceError}</p>}
+                </DialogContent>
+              </Dialog>
+            </>}
+          </div>
+      </div>}
       <div className="usage-filter-disclosure">
         <div className="usage-filter-actions">
           <button
@@ -416,17 +625,18 @@ export default function Stats({ onBack, embedded = false, onOpenManagement, prov
           >
             <SlidersHorizontal aria-hidden="true" />
             <strong>{copy("Filters", "筛选", "篩選", "フィルター")}</strong>
-            <span aria-hidden="true">{sinceOptions.find((range) => range.value === since)?.label}</span>
+            {!embedded && <span aria-hidden="true">{sinceOptions.find((range) => range.value === since)?.label}</span>}
             {hasFilters && <em aria-hidden="true">{[agentFilter, upstreamFilter, modelFilter].filter(Boolean).length}</em>}
           </button>
           <button
+            ref={refreshButton}
             className={`usage-refresh-button usage-refresh-button-visible ${refreshing ? "busy" : ""}`}
             type="button"
             aria-label={copy("Refresh usage", "刷新用量", "重新整理用量", "使用状況を更新")}
             aria-busy={refreshing}
             title={copy("Refresh current usage data", "刷新当前用量数据", "重新整理目前用量資料", "現在の使用状況データを更新")}
-            disabled={loading || refreshing}
-            onClick={() => void loadDashboard(true)}
+            aria-disabled={loading || refreshing}
+            onClick={() => { if (!loading && !refreshing) void loadDashboard(); }}
           >
             <RefreshCw aria-hidden="true" />
             <span>{refreshing
@@ -449,7 +659,7 @@ export default function Stats({ onBack, embedded = false, onOpenManagement, prov
             value={agentFilter}
             options={[
               { value: "", label: copy("All Agents", "全部 Agent", "全部 Agent", "すべての Agent") },
-              ...agents.map((agent) => ({ value: agent.agent_id, label: agent.display_name })),
+              ...agentOptions,
             ]}
             onChange={(value) => {
               setAgentFilter(value);
@@ -500,7 +710,7 @@ export default function Stats({ onBack, embedded = false, onOpenManagement, prov
             />
           </div>
         </div>
-        <div className="usage-filter-field usage-range-select">
+        {!embedded && <div className="usage-filter-field usage-range-select">
           <span>{copy("Time range", "时间范围", "時間範圍", "時間範囲")}</span>
           <CompactCombobox
             ariaLabel={copy("Time range", "时间范围", "時間範圍", "時間範囲")}
@@ -508,10 +718,56 @@ export default function Stats({ onBack, embedded = false, onOpenManagement, prov
             options={sinceOptions}
             onChange={setSince}
           />
-        </div>
+        </div>}
       </div>}
 
-      {err && <div className="banner err usage-error">{err}</div>}
+      {err && (
+        <div className="banner err usage-error">
+          <span role="alert">{err}</span>
+          <Button ref={retryButton} type="button" size="sm" variant="outline"
+            aria-disabled={refreshing} aria-busy={refreshing}
+            onClick={() => { if (!refreshing) void loadDashboard(); }}>
+            {copy("Retry", "重试", "重試", "再試行")}
+          </Button>
+        </div>
+      )}
+      {data && codexHistoryPartial && source !== "gateway" && (
+        <div className="banner warn" role="status">{copy(
+          "Some Codex logs could not be read. Displayed usage and cost may be low.",
+          "Codex 本地日志未读完，当前用量和费用可能偏低。",
+          "Codex 本機日誌未讀完，目前用量和費用可能偏低。",
+          "一部の Codex ログを読み込めなかったため、使用量と費用が少なく表示される場合があります。",
+        )}</div>
+      )}
+      {data && claudeHistoryPartial && source !== "gateway" && (
+        <div className="banner warn" role="status">{copy(
+          "Some local Claude Code logs were not read. Usage and cost may be incomplete.",
+          "部分 Claude Code 本地日志未读完，当前用量和费用可能偏低。",
+          "部分 Claude Code 本機日誌未讀完，目前用量和費用可能偏低。",
+          "一部の Claude Code ログを読み込めなかったため、使用量と費用が少なく表示される場合があります。",
+        )}</div>
+      )}
+      {data && antigravityHistoryPartial && source !== "gateway" && (
+        <div className="banner warn" role="status">{copy(
+          "Some Antigravity data could not be read safely. Usage may be incomplete.",
+          "部分 Antigravity 数据暂时无法安全读取，当前用量可能偏低。",
+          "部分 Antigravity 資料暫時無法安全讀取，目前用量可能偏低。",
+          "一部の Antigravity データを安全に読み込めなかったため、使用量が少なく表示される場合があります。",
+        )}</div>
+      )}
+      {data && claudeLegacyCorrelationPartial && source !== "gateway" && (
+        <div className="banner warn" role="status">{source === "combined" ? copy(
+          "Some Claude Code requests could not be matched to gateway records. Combined usage may count them twice.",
+          "部分 Claude Code 请求无法与网关记录对应，合并用量可能会重复计算这些请求。",
+          "部分 Claude Code 請求無法與閘道記錄對應，合併用量可能會重複計算這些請求。",
+          "一部の Claude Code リクエストをゲートウェイの記録と照合できませんでした。合計使用量に重複して含まれる場合があります。",
+        ) : copy(
+          "Some Claude Code records could not be matched to gateway records. Local usage may include gateway requests.",
+          "部分 Claude Code 记录无法与网关记录对应，本机直连可能包含经过网关的请求。",
+          "部分 Claude Code 記錄無法與閘道記錄對應，本機直連可能包含經過閘道的請求。",
+          "一部の Claude Code の記録を照合できませんでした。ローカル使用量にゲートウェイ経由のリクエストが含まれる場合があります。",
+        )}</div>
+      )}
 
       {loading ? (
         <div className="usage-loading" aria-label={copy("Loading usage", "正在加载用量", "正在載入用量", "使用状況を読み込み中")}>
@@ -520,54 +776,64 @@ export default function Stats({ onBack, embedded = false, onOpenManagement, prov
       ) : data?.empty ? (
         <div className="usage-empty panel">
           <span aria-hidden="true">⌁</span>
-          <h2>{copy("No local usage records yet", "还没有本地用量记录", "還沒有本地用量記錄", "まだローカルの使用状況記録がありません")}</h2>
-          <p>{copy(
+          <h2>{embedded
+            ? codexHistoryPartial
+              ? copy("No usage read in this selection", "当前范围暂未读到用量", "目前範圍暫未讀到用量", "選択した範囲の使用量をまだ読み込めていません")
+              : copy("No usage in this selection", "当前范围没有用量", "目前範圍沒有用量", "選択した範囲に使用量がありません")
+            : copy("No local usage records yet", "还没有本地用量记录", "還沒有本地用量記錄", "まだローカルの使用状況記録がありません")}</h2>
+          {!embedded && <p>{copy(
             "Enable Local metrics in Settings, start the proxy, and complete a model request to create usage statistics.",
             "在“设置 · 本地指标”中开启记录，启动代理并完成一次模型请求后，这里会生成统计。", "在「設定 · 本地指標」中啟用記錄，啟動代理並完成一次模型請求後，這裡會生成統計。", "「設定 · ローカルメトリクス」で記録を有効にし、プロキシを起動してモデルリクエストを1回実行すると、ここに統計が生成されます。"
-          )}</p>
+          )}</p>}
         </div>
-      ) : (
+      ) : data && (
         <>
-          <section className="usage-trend-panel">
-            <header>
-              <div>
-                <div>
-                  <h2>{copy("Usage trend", "使用趋势", "使用趨勢", "使用トレンド")}</h2>
-                  <p>{sinceOptions.find((range) => range.value === since)?.label} · {since === "24h"
-                    ? copy("Hourly", "按小时", "按小時", "時間単位")
-                    : copy("Daily", "按天", "按天", "日単位")}</p>
-                </div>
-              </div>
-              <span className="usage-dual-axis-note">{copy("Left: tokens · Right: cost", "左轴 Token · 右轴成本", "左軸 Token · 右軸成本", "左軸 Token · 右軸コスト")}</span>
-            </header>
-            <div className="usage-chart-legend">
-              <span><i className="tone-input" />{inputLabel(aggregate, copy)}</span>
-              <span><i className="tone-output" />{copy("Output", "输出", "輸出", "出力")}</span>
-              <span><i className="tone-cache-write" />{copy("Cache write", "缓存写入", "快取寫入", "キャッシュ書き込み")}</span>
-              <span><i className="tone-cache-read" />{copy("Cache hit", "缓存命中", "快取命中", "キャッシュヒット")}</span>
-              <span><i className="tone-cost" />{copy("Cost", "成本", "成本", "コスト")}</span>
-            </div>
-            <UsageTrendChart groups={trend?.groups ?? []} range={since as UsageTrendRange} />
-          </section>
+          {!embedded && trendSection}
 
           <section className="usage-hero" aria-label={copy("Usage overview", "用量总览", "用量總覽", "使用状況概要")}>
             <div className="usage-primary-metric">
               <ToneIcon type="token" />
               <div>
-                <span>{aggregate.legacy_input_requests > 0
-                  ? copy("Reported tokens", "上报 Token", "回報 Token", "報告トークン")
-                  : copy("Total tokens", "总 Token", "總 Token", "合計トークン")}</span>
-                <strong title={totalTokens == null ? undefined : totalTokens.toLocaleString(language)}>{totalTokens == null ? copy("Not reported", "未上报", "未回報", "未報告") : totalTokens.toLocaleString(language)}</strong>
-                <small>{totalTokens == null ? "" : "≈ "}{formatUsageValue(tokenMetric(aggregate, "total"), (value) => compact(value, language, 2), copy)} · {aggregate.legacy_input_requests > 0
+                <span>Token</span>
+                <strong title={totalTokens?.toLocaleString(language)}>
+                  {totalTokens == null ? copy("Not reported", "未上报", "未回報", "未報告") : overviewTokenCount(totalTokens, language)}
+                </strong>
+                <small>{aggregate.legacy_input_requests > 0
                   ? copy("reported input + output", "上游输入 + 输出", "上游輸入 + 輸出", "報告された入力 + 出力")
-                  : copy("input + output", "输入 + 输出", "輸入 + 輸出", "入力 + 出力")}</small>
+                  : copy("input + output", "输入 + 输出", "輸入 + 輸出", "入力 + 出力")}
+                  {totalTokens != null && !tokenTotal.complete && copy(" · Partially reported", " · 部分上报", " · 部分回報", " · 一部報告")}
+                </small>
               </div>
             </div>
             <div className="usage-kpi-grid">
-              <div><ToneIcon type="request" /><span>{copy("Requests", "请求", "請求", "リクエスト")}</span><strong>{aggregate.requests.toLocaleString(language)}</strong></div>
-              <div><ToneIcon type="cost" /><span>{copy("Known cost · USD", "已知成本 · USD", "已知成本 · USD", "既知のコスト · USD")}</span><strong>{cost(aggregate.cost_micros)}</strong></div>
-              <div><ToneIcon type="success" /><span>{copy("Success rate", "成功率", "成功率", "成功率")}</span><strong>{successRate(aggregate)}</strong></div>
-              <div><ToneIcon type="latency" /><span>{copy("p95 latency", "p95 延迟", "p95 延遲", "p95 レイテンシー")}</span><strong>{aggregate.requests > 0 ? latency(aggregate.p95_latency_ms) : "—"}</strong></div>
+              <div>
+                <ToneIcon type="request" />
+                <span>{copy("Requests", "请求", "請求", "リクエスト")}</span>
+                <strong title={(aggregate.local_session_requests ?? 0) > 0 ? copy(
+                  "Includes local session usage records", "包含本机会话用量记录", "包含本機工作階段用量記錄", "ローカルセッションの使用量レコードを含みます",
+                ) : undefined}>{aggregate.requests.toLocaleString(language)}</strong>
+              </div>
+              <div>
+                <ToneIcon type="cost" />
+                <span>{copy("Cost", "费用", "費用", "費用")}</span>
+                <strong title={usageCoverageLabel(aggregate, copy)}>{usageCost(aggregate)}</strong>
+                {(aggregate.estimated_cost_requests ?? 0) > 0 && (
+                  <small className="usage-cost-note" title={copy(
+                    "Local usage is estimated from model token prices. Subscription charges and discounts are separate.",
+                    "本机会话按模型 Token 单价估算。订阅费用和折扣另计。",
+                    "本機工作階段按模型 Token 單價估算。訂閱費用與折扣另計。",
+                    "ローカル使用量はモデルのトークン単価で試算します。購読料金や割引は別です。",
+                  )}>{(aggregate.actual_cost_requests ?? 0) > 0
+                    ? copy("Includes API estimates", "含 API 估算", "含 API 估算", "API 試算を含む")
+                    : copy("API reference estimate", "API 参考估算", "API 參考估算", "API 参考試算")}
+                  </small>
+                )}
+              </div>
+              <div>
+                <Database className="usage-tone-icon cache" aria-hidden="true" />
+                <span>{copy("Cache hit rate", "缓存命中率", "快取命中率", "キャッシュヒット率")}</span>
+                <strong>{cacheRate(aggregate)}</strong>
+              </div>
             </div>
           </section>
 
@@ -588,10 +854,15 @@ export default function Stats({ onBack, embedded = false, onOpenManagement, prov
             )}
           </section>
 
+          {embedded && trendSection}
+        </>
+      )}
+
+      {lastData && !lastData.empty && (
           <section className="usage-detail-panel">
             <header>
               <div>
-                <div><h2>{copy("Contribution details", "贡献明细", "貢獻明細", "貢献明細")}</h2><p>{groupLabel} · {copy("Current filters", "当前筛选范围", "當前篩選範圍", "現在のフィルタ")}</p></div>
+                <div><h2>{embedded && activeGroup === "model" ? copy("Model ranking", "模型排行", "模型排名", "モデルランキング") : copy("Contribution details", "贡献明细", "貢獻明細", "貢献明細")}</h2><p>{groupLabel} · {copy("Current filters", "当前筛选范围", "當前篩選範圍", "現在のフィルタ")}</p></div>
               </div>
               <div className="usage-segmented" role="tablist" aria-label={copy("Aggregation view", "统计视角", "統計視角", "統計ビュー")}>
                 {groups.map((group, index) => (
@@ -610,36 +881,67 @@ export default function Stats({ onBack, embedded = false, onOpenManagement, prov
                 ))}
               </div>
             </header>
-            <div className="usage-table-wrap">
-              <table className="usage-table">
-                <thead><tr><th>{groupLabel}</th><th>{copy("Requests", "请求", "請求", "リクエスト")}</th><th>{copy("Success rate", "成功率", "成功率", "成功率")}</th><th>Token</th><th>p95</th><th>{copy("Cost", "成本", "成本", "コスト")}</th></tr></thead>
+            {data && !data.empty && <div className="usage-table-wrap">
+              <table className={`usage-table${compactModelRanking ? " usage-model-ranking" : ""}`}>
+                <thead><tr>
+                  <th>{groupLabel}</th>
+                  {compactModelRanking ? <th>Agent</th> : <>
+                    <th>{copy("Requests", "请求", "請求", "リクエスト")}</th>
+                    <th>{copy("Success rate", "成功率", "成功率", "成功率")}</th>
+                  </>}
+                  <th>Token</th>
+                  {!compactModelRanking && <th>p95</th>}
+                  <th>{copy("Cost", "费用", "費用", "費用")}</th>
+                </tr></thead>
                 <tbody>
-                  {(data?.groups ?? []).map(([name, item]) => (
-                    <tr key={name}>
-                      <td><span className="usage-row-mark" />{activeGroup === "agent"
-                        ? displayName(groupDisplayName(name, activeGroup, copy))
-                        : activeGroup === "upstream" ? upstreamDisplayName(name, providers) : groupDisplayName(name, activeGroup, copy)}</td>
-                      <td>{item.requests.toLocaleString()}</td>
-                      <td>{successRate(item)}</td>
-                      <td title={usageText(item, "total", language, copy, true)}>{usageText(item, "total", language, copy)}</td>
-                      <td>{item.requests > 0 ? latency(item.p95_latency_ms) : "—"}</td>
-                      <td title={usageCoverageLabel(item, copy)}>{item.cost_micros == null ? copy("Unknown", "未知", "未知", "不明") : cost(item.cost_micros)}{item.cost_micros != null && !costCoverage(item).complete && (
-                        <small>{copy(" (partial)", "（部分）", "（部分）", "（一部）")}</small>
-                      )}</td>
-                    </tr>
-                  ))}
+                  {detailGroups.map(([name, item], index) => {
+                    const modelTokens = hasModelRanking ? tokenMetric(item, "total").value : null;
+                    const share = modelTokens != null && totalTokens != null && totalTokens > 0
+                      ? shareFormat.format(modelTokens / totalTokens) : null;
+                    const shareId = share == null ? undefined : `${modelShareId}-${index}`;
+                    return (
+                      <tr key={name}
+                        data-highlighted={highlightedModel === name ? "true" : undefined}
+                        tabIndex={hasModelRanking ? 0 : undefined}
+                        aria-describedby={shareId}
+                        onMouseEnter={hasModelRanking ? () => highlight(name, "pointer") : undefined}
+                        onMouseMove={hasModelRanking ? () => highlight(name, "pointer") : undefined}
+                        onMouseLeave={hasModelRanking ? () => clearHighlight(name, "pointer") : undefined}
+                        onFocus={hasModelRanking ? () => highlight(name, "focus") : undefined}
+                        onBlur={hasModelRanking ? () => clearHighlight(name, "focus") : undefined}>
+                        <td><span className="usage-row-mark" data-tone={byModelTrend ? modelTones.get(name) : undefined} />{activeGroup === "agent"
+                          ? displayName(groupDisplayName(name, activeGroup, copy))
+                          : activeGroup === "upstream" && name !== "(local-session)" ? upstreamDisplayName(name, providers) : groupDisplayName(name, activeGroup, copy)}</td>
+                        {compactModelRanking ? <td className="usage-model-agents">{modelAgents[name]?.map(displayName).join(", ") || "—"}</td> : <>
+                          <td>{item.requests.toLocaleString()}</td>
+                          <td>{successRate(item)}</td>
+                        </>}
+                        <td title={usageText(item, "total", language, copy, true)}>
+                          {usageText(item, "total", language, copy)}
+                          {share != null && <span id={shareId} className="usage-model-share" aria-hidden={highlightedModel !== name} title={shareLabel}>
+                            <span className="sr-only">{shareLabel} </span>{share}
+                          </span>}
+                        </td>
+                        {!compactModelRanking && <td>{item.requests > (item.local_session_requests ?? 0) ? latency(item.p95_latency_ms) : "—"}</td>}
+                        <td title={usageCoverageLabel(item, copy)}>
+                          {item.cost_micros == null && !compactModelRanking ? copy("Unknown", "未知", "未知", "不明") : usageCost(item)}
+                          {item.cost_micros != null && !costCoverage(item).complete && (
+                            <small>{copy(" (partial)", "（部分）", "（部分）", "（一部）")}</small>
+                          )}
+                        </td>
+                      </tr>
+                    );
+                  })}
                 </tbody>
               </table>
-              {(data?.groups.length ?? 0) === 0 && (
+              {data.groups.length === 0 && (
                 <div className="usage-table-empty">{copy(
                   "No groups to display for this view.",
                   "当前视角没有可显示的分组。", "當前視角沒有可顯示的分組。", "現在のビューには表示可能なグループがありません。"
                 )}</div>
               )}
-            </div>
+            </div>}
           </section>
-
-        </>
       )}
 
       {selectedBudgets.length > 0 && (

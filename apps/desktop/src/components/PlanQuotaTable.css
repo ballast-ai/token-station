@@ -1,0 +1,65 @@
+.plan-quota-section {
+  display: grid;
+  gap: 8px;
+  min-width: 0;
+}
+
+.plan-quota-section > header,
+.plan-quota-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.plan-quota-section > header { justify-content: space-between; }
+.plan-quota-section h2 { margin: 0; font-size: 16px; }
+.plan-quota-actions > span { color: var(--muted); font-size: 12px; }
+
+.plan-quota-table {
+  width: 100%;
+  overflow: hidden;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  border-spacing: 0;
+  background: var(--surface);
+  text-align: start;
+}
+
+.plan-quota-table :is(td, th) {
+  padding: 6px 12px;
+  text-align: start;
+  overflow-wrap: anywhere;
+}
+
+.plan-quota-table thead th {
+  color: var(--muted);
+  background: var(--surface-2);
+  font-size: 12px;
+  font-weight: 500;
+}
+
+.plan-quota-table tbody :is(td, th) { border-top: 1px solid var(--line); }
+.plan-quota-table tbody th { font-weight: 600; }
+.plan-quota-table :is(th, td):last-child { width: 1%; white-space: nowrap; }
+.plan-quota-details-button { padding-inline: 2px; }
+
+.plan-quota-window { display: grid; gap: 3px; min-width: 0; }
+.plan-quota-window > div { display: flex; flex-wrap: wrap; align-items: baseline; gap: 2px 6px; }
+.plan-quota-window span { color: var(--muted); font-size: 12px; }
+.plan-quota-window strong { font-variant-numeric: tabular-nums; }
+.plan-quota-window meter { display: block; width: 100%; min-width: 0; height: 6px; appearance: none; }
+.plan-quota-window meter::-webkit-meter-bar { background: var(--line); border: 0; border-radius: 4px; }
+.plan-quota-window meter::-webkit-meter-optimum-value { background: var(--signal); border-radius: 4px; }
+.plan-quota-window meter::-moz-meter-bar { background: var(--signal); border-radius: 4px; }
+
+.plan-quota-dialog-windows { display: grid; gap: 12px; }
+.plan-quota-manage-option { display: flex; gap: 8px; align-items: center; }
+.plan-quota-manage-option input { accent-color: var(--signal); }
+.plan-quota-status { color: var(--warning); font-size: 12px; }
+.plan-quota-empty { margin: 0; padding: 10px 12px; color: var(--muted); }
+
+@media (max-width: 660px) {
+  .plan-quota-table .plan-quota-secondary { display: none; }
+  .plan-quota-table :is(td, th) { padding-inline: 8px; }
+}

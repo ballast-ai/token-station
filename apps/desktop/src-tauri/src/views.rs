@@ -246,6 +246,8 @@ pub(crate) struct SettingsView {
 #[derive(Serialize)]
 pub(crate) struct AggView {
     pub(crate) requests: u64,
+    #[serde(skip_serializing_if = "is_zero")]
+    pub(crate) local_session_requests: u64,
     pub(crate) errors: u64,
     pub(crate) p50_latency_ms: u64,
     pub(crate) p95_latency_ms: u64,
@@ -280,6 +282,7 @@ impl AggView {
     pub(crate) fn zero() -> Self {
         Self {
             requests: 0,
+            local_session_requests: 0,
             errors: 0,
             p50_latency_ms: 0,
             p95_latency_ms: 0,
@@ -313,6 +316,7 @@ impl AggView {
     pub(crate) fn from(a: &stats::Aggregate) -> Self {
         Self {
             requests: a.requests,
+            local_session_requests: a.local_session_requests,
             errors: a.errors,
             p50_latency_ms: a.p50_latency_ms,
             p95_latency_ms: a.p95_latency_ms,
@@ -343,6 +347,10 @@ impl AggView {
             cache_write_unrecorded_requests: a.cache_write_unrecorded_requests,
         }
     }
+}
+
+fn is_zero(value: &u64) -> bool {
+    *value == 0
 }
 
 #[cfg(test)]

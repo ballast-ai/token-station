@@ -11,6 +11,23 @@ const OPTIONS = [
 ];
 
 describe("CompactCombobox", () => {
+  it("widens a compact trigger's menu without overflowing the right edge", async () => {
+    const user = userEvent.setup();
+    render(<CompactCombobox ariaLabel="Source" value="deepseek" options={OPTIONS}
+      minMenuWidth={176} onChange={vi.fn()} />);
+    const trigger = screen.getByRole("combobox", { name: "Source" });
+    vi.spyOn(trigger, "getBoundingClientRect").mockReturnValue(
+      DOMRect.fromRect({ x: window.innerWidth - 92, y: 32, width: 80, height: 34 }),
+    );
+
+    await user.click(trigger);
+
+    expect(screen.getByRole("listbox").parentElement).toHaveStyle({
+      width: "176px",
+      left: `${window.innerWidth - 188}px`,
+    });
+  });
+
   it("keeps searchable options visible at the bottom when scrolling cannot move the trigger", async () => {
     const user = userEvent.setup();
     const originalInnerHeight = window.innerHeight;

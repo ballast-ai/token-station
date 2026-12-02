@@ -3168,6 +3168,70 @@ fn harness_mapping_runs_before_quota_priority_fallback() {
 }
 
 #[test]
+fn claude_response_correlates_with_the_usage_dashboard() {
+    use token_station_cli::stats::{
+        DashboardQuery, GroupBy, LocalUsageRow, StatsFilter, UsageSource, collect_dashboard,
+    };
+
+    let upstream = MockUpstream::start(vec![vec![http_json(
+        200,
+        &harness_routing_answer("chatcmpl-correlation", "mock-model").to_string(),
+    )]]);
+    let key = key_file("claude-correlation", "sk-fixture");
+    let proxy = start_proxy_with_agent(&upstream, &key, true, "agent-anthropic");
+    let (status, body) = post_claude_model(&proxy, "auto");
+    assert_eq!(status, 200, "{body}");
+    let message: Value = serde_json::from_str(&body).expect("Anthropic message");
+    let message_id = message["id"].as_str().expect("delivered message ID");
+    let model = message["model"].as_str().expect("delivered model ID");
+    let wait_until = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while proxy.control.in_flight() != 0 {
+        assert!(
+            std::time::Instant::now() < wait_until,
+            "receipt still in flight"
+        );
+        settle();
+    }
+    let now = u64::try_from(
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis(),
+    )
+    .unwrap();
+    let report = collect_dashboard(
+        &proxy.data_dir.join("metrics.sqlite"),
+        DashboardQuery {
+            cutoff_ms: Some(now.saturating_sub(60_000)),
+            until_ms: now + 1,
+            group_by: GroupBy::Model,
+            trend_by: GroupBy::Hour,
+            source: UsageSource::Combined,
+            filter: StatsFilter {
+                agent_id: Some("claude-code"),
+                ..Default::default()
+            },
+            local_prices: &std::collections::BTreeMap::new(),
+        },
+        vec![LocalUsageRow {
+            agent_id: "claude-code".into(),
+            model: Some(model.into()),
+            client_message_id: Some(message_id.into()),
+            request_id: Some("req_provider_fixture".into()),
+            observed_at_ms: now,
+            input_tokens: Some(10),
+            output_tokens: Some(2),
+            ..Default::default()
+        }],
+    )
+    .expect("usage report loads");
+    assert_eq!(report.usage.total.requests, 1);
+    assert_eq!(report.usage.total.local_session_requests, 0);
+    assert!(!report.claude_legacy_correlation_partial);
+    std::fs::remove_file(key).ok();
+}
+
+#[test]
 fn claude_code_native_model_names_select_logical_harness_routes() {
     let home = MockUpstream::start(vec![vec![http_json(
         200,

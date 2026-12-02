@@ -4,7 +4,7 @@ import type { AggView } from "../api";
 import { useLocalizedCopy } from "./LanguageProvider";
 import { cacheMetric, costCoverage, formatUsd, tokenMetric, formatUsageValue, usageCoverageLabel } from "../usagePresentation";
 
-export type UsageTrendRange = "24h" | "7d" | "30d" | "all";
+export type UsageTrendRange = "24h" | "7d" | "30d" | "all" | "today" | "calendar-7d" | "calendar-30d";
 
 interface UsageTrendChartProps {
   groups: [string, AggView][];
@@ -26,6 +26,7 @@ type TokenSeriesKey =
 
 const WIDTH = 920;
 const HEIGHT = 300;
+const HOUR_MS = 3_600_000;
 const PLOT = { left: 58, right: 64, top: 18, bottom: 42 };
 const TOKEN_SERIES: {
   key: TokenSeriesKey;
@@ -59,19 +60,39 @@ function compact(value: number, locale: string): string {
   }).format(value);
 }
 
-function bucketStart(ms: number, unit: "hour" | "day"): number {
-  const date = new Date(ms);
-  // Subtract elapsed minutes so the second occurrence of a DST hour stays distinct.
-  if (unit === "hour") return ms - date.getMinutes() * 60_000 - date.getSeconds() * 1_000 - date.getMilliseconds();
-  date.setHours(0, 0, 0, 0);
-  return date.getTime();
+function millisecondsIntoHour(date: Date): number {
+  return date.getMinutes() * 60_000 + date.getSeconds() * 1_000 + date.getMilliseconds();
 }
 
-function shiftBucket(ms: number, unit: "hour" | "day", amount: number): number {
-  if (unit === "hour") return ms + amount * 3_600_000;
+function offsetBoundary(start: number, end: number): number {
+  const previousOffset = new Date(start).getTimezoneOffset();
+  // An offset change can begin a bucket partway through the displayed hour.
+  while (end - start > 1) {
+    const midpoint = Math.floor((start + end) / 2);
+    if (new Date(midpoint).getTimezoneOffset() === previousOffset) start = midpoint;
+    else end = midpoint;
+  }
+  return end;
+}
+
+function bucketStart(ms: number, unit: "hour" | "day"): number {
+  const date = new Date(ms);
+  if (unit === "day") return date.setHours(0, 0, 0, 0);
+  const start = ms - millisecondsIntoHour(date);
+  return new Date(start).getTimezoneOffset() === date.getTimezoneOffset() ? start : offsetBoundary(start, ms);
+}
+
+function shiftDay(ms: number, amount: number): number {
   const date = new Date(ms);
   date.setDate(date.getDate() + amount);
-  return date.getTime();
+  return date.setHours(0, 0, 0, 0);
+}
+
+function nextBucket(ms: number, unit: "hour" | "day"): number {
+  if (unit === "day") return shiftDay(ms, 1);
+  const date = new Date(ms);
+  const end = ms + HOUR_MS - millisecondsIntoHour(date);
+  return date.getTimezoneOffset() === new Date(end).getTimezoneOffset() ? end : offsetBoundary(ms, end);
 }
 
 function detailedLabel(timestamp: number, unit: "hour" | "day", locale: string): string {
@@ -107,25 +128,42 @@ export function normalizeBuckets(
   groups: [string, AggView][],
   range: UsageTrendRange,
   nowMs: number,
+  seriesTimestamps: Iterable<number> = [],
 ): { buckets: TrendBucket[]; unit: "hour" | "day" } {
-  const unit = range === "24h" ? "hour" : "day";
+  const unit = range === "24h" || range === "today" ? "hour" : "day";
   const indexed = new Map<number, AggView>();
   for (const [raw, aggregate] of groups) {
     const timestamp = Number(raw);
-    if (Number.isFinite(timestamp)) indexed.set(bucketStart(timestamp, unit), aggregate);
+    if (Number.isFinite(new Date(timestamp).getTime())) indexed.set(timestamp, aggregate);
+  }
+  for (const timestamp of seriesTimestamps) {
+    if (Number.isFinite(new Date(timestamp).getTime()) && !indexed.has(timestamp)) indexed.set(timestamp, EMPTY_AGGREGATE);
+  }
+  const bucket = (timestamp: number): TrendBucket => ({
+    key: String(timestamp), timestamp, aggregate: indexed.get(timestamp) ?? EMPTY_AGGREGATE,
+  });
+  const between = (start: number, end: number): TrendBucket[] => {
+    const timestamps = new Set<number>();
+    for (let timestamp = start; timestamp < end; timestamp = nextBucket(timestamp, unit)) timestamps.add(timestamp);
+    // The backend's actual bucket boundaries take precedence over synthetic empty slots.
+    for (const timestamp of indexed.keys()) {
+      if (timestamp >= start && timestamp < end) timestamps.add(timestamp);
+    }
+    return [...timestamps].sort((left, right) => left - right).map(bucket);
+  };
+
+  if (range === "today" || range === "calendar-7d" || range === "calendar-30d") {
+    const midnight = bucketStart(nowMs, "day");
+    const dayCount = range === "today" ? 1 : range === "calendar-7d" ? 7 : 30;
+    return { unit, buckets: between(shiftDay(midnight, 1 - dayCount), shiftDay(midnight, 1)) };
   }
 
   const duration = range === "24h" ? 86_400_000 : range === "7d" ? 7 * 86_400_000 : range === "30d" ? 30 * 86_400_000 : null;
   if (duration != null) {
-    const end = bucketStart(nowMs, unit);
     // The backend filters by elapsed duration before grouping. Both endpoint
     // buckets can be partial, and calendar-day counts can vary across DST.
     const start = bucketStart(nowMs - duration, unit);
-    const buckets: TrendBucket[] = [];
-    for (let timestamp = start; timestamp <= end; timestamp = shiftBucket(timestamp, unit, 1)) {
-      buckets.push({ key: String(timestamp), timestamp, aggregate: indexed.get(timestamp) ?? EMPTY_AGGREGATE });
-    }
-    return { unit, buckets };
+    return { unit, buckets: between(start, nextBucket(bucketStart(nowMs, unit), unit)) };
   }
 
   const timestamps = [...indexed.keys()].sort((left, right) => left - right);
@@ -136,7 +174,7 @@ export function normalizeBuckets(
   for (
     let cursor = first;
     cursor <= last && continuous.length < 120;
-    cursor = shiftBucket(cursor, unit, 1)
+    cursor = shiftDay(cursor, 1)
   ) {
     continuous.push(cursor);
   }
@@ -144,22 +182,18 @@ export function normalizeBuckets(
   // Zero-valued boundary days return each curve to baseline around sparse gaps.
   const sparse = new Set(timestamps);
   for (let index = 1; index < timestamps.length; index += 1) {
-    const after = shiftBucket(timestamps[index - 1], unit, 1);
-    const before = shiftBucket(timestamps[index], unit, -1);
+    const after = shiftDay(timestamps[index - 1], 1);
+    const before = shiftDay(timestamps[index], -1);
     if (after < timestamps[index]) { sparse.add(after); sparse.add(before); }
   }
-  const source = continuous[continuous.length - 1] === last ? continuous : [...sparse].sort((a, b) => a - b);
+  const source = continuous[continuous.length - 1] === last ? new Set([...continuous, ...timestamps]) : sparse;
   return {
     unit,
-    buckets: source.map((timestamp) => ({
-      key: String(timestamp),
-      timestamp,
-      aggregate: indexed.get(timestamp) ?? EMPTY_AGGREGATE,
-    })),
+    buckets: [...source].sort((left, right) => left - right).map(bucket),
   };
 }
 
-function tickIndexes(timestamps: number[]): number[] {
+export function tickIndexes(timestamps: number[]): number[] {
   if (timestamps.length <= 1) return timestamps.map((_, index) => index);
   const last = timestamps.length - 1;
   const minimumGap = (timestamps[last] - timestamps[0]) / 6;

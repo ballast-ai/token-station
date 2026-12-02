@@ -59,9 +59,9 @@ export function formatUsageValue(
   return format(metric.value) + (metric.complete ? "" : copy(" (partial)", "（部分上报）", "（部分回報）", "（一部報告）"));
 }
 
-export function formatUsd(micros: number | null): string {
+export function formatUsd(micros: number | null, centsOnly = false): string {
   if (micros == null) return "—";
-  return `$${(micros / 1_000_000).toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 6 })}`;
+  return `$${(micros / 1_000_000).toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: centsOnly ? 2 : 6 })}`;
 }
 
 export function costCoverage(value: AggView) {
@@ -99,10 +99,14 @@ export function usageCoverageLabel(value: AggView, copy: LocalizedCopy): string 
     `${coverage.missingPrice} 次缺少價格 · ${missingUsage} 次用量不完整`,
     `${coverage.missingPrice} 件の価格なし · ${missingUsage} 件の使用量不完全`,
   );
+  const subscriptions = value.subscription_requests ?? 0;
   return gaps + (failed > 0 ? copy(
     ` · ${failed} failed/cancelled without usage`,
     ` · ${failed} 次失败/取消未返回用量`,
     ` · ${failed} 次失敗/取消未回報用量`,
     ` · ${failed} 件の失敗・キャンセルで使用量なし`,
+  ) : "") + (subscriptions > 0 ? copy(
+    ` · ${subscriptions} covered by subscription allowance`,
+    ` · ${subscriptions} 次使用套餐额度`, ` · ${subscriptions} 次使用方案額度`, ` · ${subscriptions} 件はプラン枠を使用`,
   ) : "");
 }
