@@ -275,6 +275,34 @@ pub enum UsageSource {
     Local,
 }
 
+/// USD reference rates for native session observations.
+#[derive(Debug, Clone, Default)]
+pub struct LocalModelPrice {
+    pub base: crate::pricing::ModelPrice,
+    /// Each threshold applies to the full request when inclusive input exceeds it.
+    pub context_tiers: BTreeMap<u64, crate::pricing::ModelPrice>,
+}
+
+impl From<crate::pricing::ModelPrice> for LocalModelPrice {
+    fn from(base: crate::pricing::ModelPrice) -> Self {
+        Self {
+            base,
+            context_tiers: BTreeMap::new(),
+        }
+    }
+}
+
+impl LocalModelPrice {
+    #[must_use]
+    pub fn cost_micros(&self, usage: &token_station_protocol::Usage) -> i64 {
+        self.context_tiers
+            .range(..usage.input_tokens)
+            .next_back()
+            .map_or(&self.base, |(_, price)| price)
+            .cost_micros(usage)
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 pub struct DashboardQuery<'a> {
     pub cutoff_ms: Option<u64>,
@@ -284,7 +312,7 @@ pub struct DashboardQuery<'a> {
     pub source: UsageSource,
     pub filter: StatsFilter<'a>,
     /// Reference rates for native session rows, keyed by exact model ID.
-    pub local_prices: &'a BTreeMap<String, crate::pricing::ModelPrice>,
+    pub local_prices: &'a BTreeMap<String, LocalModelPrice>,
 }
 
 pub struct DashboardReport {
@@ -436,7 +464,7 @@ fn map_local_rows(
     start_ms: u64,
     until_ms: u64,
     identities: &HashSet<(&str, &str)>,
-    prices: &BTreeMap<String, crate::pricing::ModelPrice>,
+    prices: &BTreeMap<String, LocalModelPrice>,
 ) -> Result<Vec<Row>, String> {
     if local.is_empty() {
         return Ok(Vec::new());
@@ -1599,19 +1627,29 @@ mod tests {
             reasoning_tokens: Some(25_000),
             ..Default::default()
         };
+        let base = crate::pricing::ModelPrice {
+            input_per_mtok: 2_000_000,
+            output_per_mtok: 10_000_000,
+            cache_read_per_mtok: 100_000,
+            cache_write_5m_per_mtok: Some(2_500_000),
+            cache_write_1h_per_mtok: Some(4_000_000),
+            ..Default::default()
+        };
         let local_prices = BTreeMap::from([
             (
                 "priced".to_owned(),
-                crate::pricing::ModelPrice {
-                    input_per_mtok: 2_000_000,
-                    output_per_mtok: 10_000_000,
-                    cache_read_per_mtok: 100_000,
-                    cache_write_5m_per_mtok: Some(2_500_000),
-                    cache_write_1h_per_mtok: Some(4_000_000),
-                    ..Default::default()
+                super::LocalModelPrice {
+                    base,
+                    context_tiers: BTreeMap::from([(
+                        300_000,
+                        crate::pricing::ModelPrice {
+                            input_per_mtok: 3_000_000,
+                            ..base
+                        },
+                    )]),
                 },
             ),
-            ("free".to_owned(), crate::pricing::ModelPrice::default()),
+            ("free".to_owned(), super::LocalModelPrice::default()),
         ]);
         let report = collect_dashboard(
             &path,
@@ -1651,9 +1689,9 @@ mod tests {
         assert_eq!(total.missing_usage_requests, 2);
         assert_eq!(total.actual_cost_requests, 1);
         assert_eq!(total.estimated_cost_requests, 2);
-        assert_eq!(total.cost_micros, Some(1_910_000));
+        assert_eq!(total.cost_micros, Some(2_010_000));
         let groups: BTreeMap<_, _> = report.usage.groups.into_iter().collect();
-        assert_eq!(groups["priced"].cost_micros, Some(1_860_000));
+        assert_eq!(groups["priced"].cost_micros, Some(1_960_000));
         assert_eq!(groups["free"].cost_micros, Some(0));
         assert_eq!(groups["priced-fast"].cost_micros, None);
         assert_eq!(report.trend.groups[0].1.cost_micros, total.cost_micros);

@@ -278,22 +278,38 @@ pub(crate) async fn get_usage_dashboard(
     state: State<'_, AppStateManaged>,
     request: UsageDashboardRequest,
 ) -> Result<UsageDashboardView, String> {
-    let (data_dir, pricing) = {
+    let (data_dir, pricing, public_catalog_egress) = {
         let inner = state.0.lock().unwrap();
+        let data_dir = inner.data_dir();
+        let egress = draft_egress_config(&inner.draft).ok().map(|egress| {
+            let secrets = secrets::SecretStore::from_egress_config(&egress, &data_dir);
+            (egress, secrets)
+        });
         (
-            inner.data_dir(),
+            data_dir,
             draft_price_table(&inner).unwrap_or_default(),
+            egress,
         )
     };
-    tauri::async_runtime::spawn_blocking(move || usage_dashboard(&data_dir, request, &pricing))
-        .await
-        .map_err(|_| "Cannot read the usage dashboard.".to_owned())?
+    tauri::async_runtime::spawn_blocking(move || {
+        usage_dashboard(
+            &data_dir,
+            request,
+            &pricing,
+            public_catalog_egress
+                .as_ref()
+                .map(|(egress, secrets)| (egress, secrets)),
+        )
+    })
+    .await
+    .map_err(|_| "Cannot read the usage dashboard.".to_owned())?
 }
 
 fn usage_dashboard(
     data_dir: &Path,
     request: UsageDashboardRequest,
     pricing: &PriceTable,
+    public_catalog_egress: Option<(&EgressConfig, &secrets::SecretStore)>,
 ) -> Result<UsageDashboardView, String> {
     let now_ms = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -348,6 +364,7 @@ fn usage_dashboard(
             .filter(|row| !row.via_gateway)
             .filter_map(|row| row.model.as_deref())
             .collect(),
+        public_catalog_egress,
     );
     let report = stats::collect_dashboard(
         &data_dir.join("metrics.sqlite"),
