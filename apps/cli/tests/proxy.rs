@@ -1591,7 +1591,7 @@ fn last_decision(data_dir: &Path) -> std::collections::BTreeMap<String, String> 
         [],
         |row| {
             let mut out = std::collections::BTreeMap::new();
-            for (index, name) in row.as_ref().column_names().iter().enumerate() {
+            for (index, name) in row.as_ref().column_names().enumerate() {
                 let value: rusqlite::types::Value = row.get(index)?;
                 out.insert((*name).to_owned(), format!("{value:?}"));
             }
@@ -1610,7 +1610,7 @@ fn last_row(data_dir: &Path) -> std::collections::BTreeMap<String, String> {
             [],
             |row| {
                 let mut out = std::collections::BTreeMap::new();
-                for (index, name) in row.as_ref().column_names().iter().enumerate() {
+                for (index, name) in row.as_ref().column_names().enumerate() {
                     let value: rusqlite::types::Value = row.get(index)?;
                     out.insert((*name).to_owned(), format!("{value:?}"));
                 }
