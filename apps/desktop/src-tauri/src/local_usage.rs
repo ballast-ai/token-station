@@ -36,6 +36,8 @@ pub(crate) struct LocalUsage {
     pub(crate) output_tokens: Option<u64>,
     pub(crate) cache_read_tokens: Option<u64>,
     pub(crate) cache_write_tokens: Option<u64>,
+    pub(crate) cache_write_5m_tokens: Option<u64>,
+    pub(crate) cache_write_1h_tokens: Option<u64>,
     pub(crate) reasoning_tokens: Option<u64>,
     pub(crate) via_gateway: bool,
 }
@@ -147,6 +149,8 @@ impl LocalUsage {
             output_tokens: tokens.output_tokens,
             cache_read_tokens: tokens.cache_read_tokens,
             cache_write_tokens: tokens.cache_write_tokens,
+            cache_write_5m_tokens: None,
+            cache_write_1h_tokens: None,
             reasoning_tokens: tokens.reasoning_tokens,
             via_gateway,
         }
@@ -161,6 +165,8 @@ impl LocalUsage {
         self.output_tokens = self.output_tokens.max(row.output_tokens);
         self.cache_read_tokens = self.cache_read_tokens.max(row.cache_read_tokens);
         self.cache_write_tokens = self.cache_write_tokens.max(row.cache_write_tokens);
+        self.cache_write_5m_tokens = self.cache_write_5m_tokens.max(row.cache_write_5m_tokens);
+        self.cache_write_1h_tokens = self.cache_write_1h_tokens.max(row.cache_write_1h_tokens);
         self.reasoning_tokens = self.reasoning_tokens.max(row.reasoning_tokens);
     }
 }

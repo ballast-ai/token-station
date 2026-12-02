@@ -276,8 +276,14 @@ pub(crate) async fn get_usage_dashboard(
     state: State<'_, AppStateManaged>,
     request: UsageDashboardRequest,
 ) -> Result<UsageDashboardView, String> {
-    let data_dir = state.0.lock().unwrap().data_dir();
-    tauri::async_runtime::spawn_blocking(move || usage_dashboard(&data_dir, request))
+    let (data_dir, pricing) = {
+        let inner = state.0.lock().unwrap();
+        (
+            inner.data_dir(),
+            draft_price_table(&inner).unwrap_or_default(),
+        )
+    };
+    tauri::async_runtime::spawn_blocking(move || usage_dashboard(&data_dir, request, &pricing))
         .await
         .map_err(|_| "Cannot read the usage dashboard.".to_owned())?
 }
@@ -285,6 +291,7 @@ pub(crate) async fn get_usage_dashboard(
 fn usage_dashboard(
     data_dir: &Path,
     request: UsageDashboardRequest,
+    pricing: &PriceTable,
 ) -> Result<UsageDashboardView, String> {
     let now_ms = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -298,7 +305,7 @@ fn usage_dashboard(
         "today" | "24h" => stats::GroupBy::Hour,
         _ => stats::GroupBy::Day,
     };
-    let local = if request.source == stats::UsageSource::Gateway {
+    let local: Vec<_> = if request.source == stats::UsageSource::Gateway {
         Vec::new()
     } else {
         let enabled = local_usage_preferences(data_dir).unwrap_or_default();
@@ -317,10 +324,21 @@ fn usage_dashboard(
                 output_tokens: row.output_tokens,
                 cache_read_tokens: row.cache_read_tokens,
                 cache_write_tokens: row.cache_write_tokens,
+                cache_write_5m_tokens: row.cache_write_5m_tokens,
+                cache_write_1h_tokens: row.cache_write_1h_tokens,
                 reasoning_tokens: row.reasoning_tokens,
             })
             .collect()
     };
+    let local_prices = pricing_catalog::local_reference_prices(
+        data_dir,
+        pricing,
+        local
+            .iter()
+            .filter(|row| !row.via_gateway)
+            .filter_map(|row| row.model.as_deref())
+            .collect(),
+    );
     let report = stats::collect_dashboard(
         &data_dir.join("metrics.sqlite"),
         stats::DashboardQuery {
@@ -329,6 +347,7 @@ fn usage_dashboard(
             group_by,
             trend_by,
             source: request.source,
+            local_prices: &local_prices,
             filter: stats::StatsFilter {
                 agent_id: request.agent_id.as_deref(),
                 upstream: request.upstream.as_deref(),

@@ -71,8 +71,10 @@ function overviewTokenCount(value: number, locale: string): string {
   return `${millions}M`;
 }
 
-function cost(micros: number | null): string {
-  return formatUsd(micros);
+function usageCost(aggregate: AggView): string {
+  const micros = aggregate.cost_micros;
+  const estimated = micros != null && (aggregate.estimated_cost_requests ?? 0) > 0;
+  return (estimated ? "≈ " : "") + formatUsd(micros, estimated && micros >= 10_000);
 }
 
 function successRate(aggregate: AggView): string {
@@ -724,7 +726,18 @@ export default function Stats({ onBack, embedded = false, onOpenManagement, prov
               <div>
                 <ToneIcon type="cost" />
                 <span>{copy("Cost", "费用", "費用", "費用")}</span>
-                <strong title={usageCoverageLabel(aggregate, copy)}>{cost(aggregate.cost_micros)}</strong>
+                <strong title={usageCoverageLabel(aggregate, copy)}>{usageCost(aggregate)}</strong>
+                {(aggregate.estimated_cost_requests ?? 0) > 0 && (
+                  <small className="usage-cost-note" title={copy(
+                    "Local usage is estimated from model token prices. Subscription charges and discounts are separate.",
+                    "本机会话按模型 Token 单价估算。订阅费用和折扣另计。",
+                    "本機工作階段按模型 Token 單價估算。訂閱費用與折扣另計。",
+                    "ローカル使用量はモデルのトークン単価で試算します。購読料金や割引は別です。",
+                  )}>{(aggregate.actual_cost_requests ?? 0) > 0
+                    ? copy("Includes API estimates", "含 API 估算", "含 API 估算", "API 試算を含む")
+                    : copy("API reference estimate", "API 参考估算", "API 參考估算", "API 参考試算")}
+                  </small>
+                )}
               </div>
               <div>
                 <Database className="usage-tone-icon cache" aria-hidden="true" />
@@ -784,7 +797,8 @@ export default function Stats({ onBack, embedded = false, onOpenManagement, prov
                     <th>{copy("Success rate", "成功率", "成功率", "成功率")}</th>
                   </>}
                   <th>Token</th>
-                  {!compactModelRanking && <><th>p95</th><th>{copy("Cost", "成本", "成本", "コスト")}</th></>}
+                  {!compactModelRanking && <th>p95</th>}
+                  <th>{copy("Cost", "费用", "費用", "費用")}</th>
                 </tr></thead>
                 <tbody>
                   {detailGroups.map(([name, item]) => (
@@ -797,12 +811,13 @@ export default function Stats({ onBack, embedded = false, onOpenManagement, prov
                         <td>{successRate(item)}</td>
                       </>}
                       <td title={usageText(item, "total", language, copy, true)}>{usageText(item, "total", language, copy)}</td>
-                      {!compactModelRanking && <>
-                        <td>{item.requests > (item.local_session_requests ?? 0) ? latency(item.p95_latency_ms) : "—"}</td>
-                        <td title={usageCoverageLabel(item, copy)}>{item.cost_micros == null ? copy("Unknown", "未知", "未知", "不明") : cost(item.cost_micros)}{item.cost_micros != null && !costCoverage(item).complete && (
+                      {!compactModelRanking && <td>{item.requests > (item.local_session_requests ?? 0) ? latency(item.p95_latency_ms) : "—"}</td>}
+                      <td title={usageCoverageLabel(item, copy)}>
+                        {item.cost_micros == null && !compactModelRanking ? copy("Unknown", "未知", "未知", "不明") : usageCost(item)}
+                        {item.cost_micros != null && !costCoverage(item).complete && (
                           <small>{copy(" (partial)", "（部分）", "（部分）", "（一部）")}</small>
-                        )}</td>
-                      </>}
+                        )}
+                      </td>
                     </tr>
                   ))}
                 </tbody>

@@ -13,6 +13,7 @@ use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
+use token_station_cli::pricing::{ModelPrice, PriceTable};
 
 const CATALOG_URL: &str = "https://models.dev/api.json";
 const CACHE_TTL: Duration = Duration::from_secs(24 * 60 * 60);
@@ -112,6 +113,27 @@ struct CatalogCost {
     cache_read: Option<f64>,
     cache_write: Option<f64>,
     reasoning: Option<f64>,
+}
+
+impl CatalogCost {
+    fn rates(&self, default_write_multiplier: f64) -> Result<Option<ModelPrice>, String> {
+        let (Some(input), Some(output), Some(cache_read)) =
+            (self.input, self.output, self.cache_read)
+        else {
+            return Ok(None);
+        };
+        // A missing write rate uses the standard input rate for that token
+        // class. An explicit zero is still a catalog price.
+        let cache_write = self.cache_write.unwrap_or(input * default_write_multiplier);
+        Ok(Some(ModelPrice {
+            input_per_mtok: usd_per_mtok_to_micros(input)?,
+            output_per_mtok: usd_per_mtok_to_micros(output)?,
+            cache_read_per_mtok: usd_per_mtok_to_micros(cache_read)?,
+            cache_write_per_mtok: usd_per_mtok_to_micros(cache_write)?,
+            reasoning_per_mtok: self.reasoning.map(usd_per_mtok_to_micros).transpose()?,
+            ..ModelPrice::default()
+        }))
+    }
 }
 
 fn validate_unique_provider_namespaces(
@@ -599,6 +621,82 @@ fn suggest_many_from_json(
     Ok(suggestions)
 }
 
+/// Resolve current standard reference prices without sending session metadata
+/// to the catalog or using a gateway channel's account-specific rate.
+pub(crate) fn local_reference_prices(
+    data_dir: &Path,
+    configured: &PriceTable,
+    model_ids: BTreeSet<&str>,
+) -> BTreeMap<String, ModelPrice> {
+    let mut prices = BTreeMap::new();
+    let mut remaining = Vec::new();
+    for model in model_ids {
+        if let Some(price) = configured
+            .models
+            .get(model)
+            .filter(|price| !model.contains('/') && price.validate().is_ok())
+        {
+            prices.insert(model.to_owned(), *price);
+            continue;
+        }
+        let (prefix, id) = model
+            .split_once('/')
+            .map_or((None, model), |(prefix, id)| (Some(prefix), id));
+        let maker =
+            infer_official_provider(id).or_else(|| id.starts_with("grok-").then_some("xai"));
+        if prefix.is_some() && prefix != maker {
+            continue;
+        }
+        if matches!(id, "gpt-6.1-sol" | "gpt-6.2-sol") {
+            // https://platform.openai.com/pricing — Standard rates and 30m writes.
+            prices.insert(
+                model.to_owned(),
+                ModelPrice {
+                    input_per_mtok: 2_000_000,
+                    output_per_mtok: 10_000_000,
+                    cache_read_per_mtok: 100_000,
+                    cache_write_per_mtok: 2_500_000,
+                    ..ModelPrice::default()
+                },
+            );
+        } else {
+            remaining.push((model, maker, id));
+        }
+    }
+    if remaining.is_empty() {
+        return prices;
+    }
+    let providers = [CatalogCacheKind::Prices, CatalogCacheKind::Models]
+        .into_iter()
+        .find_map(|kind| {
+            let cached = read_cache(data_dir, kind).filter(|cache| cache.fresh)?;
+            let providers: BTreeMap<String, CatalogProvider> =
+                serde_json::from_str(&cached.body).ok()?;
+            validate_unique_provider_namespaces(&providers).ok()?;
+            Some(providers)
+        });
+    let builtin = PriceTable::builtin();
+    for (model, maker, id) in remaining {
+        let public = maker.and_then(|maker| {
+            let (_, provider) = find_provider(providers.as_ref()?, maker)?;
+            let entry = provider.models.get(id)?;
+            (entry.id.is_empty() || entry.id == id).then_some(())?;
+            let multiplier = if maker == "anthropic" { 1.25 } else { 1.0 };
+            entry.cost.as_ref()?.rates(multiplier).ok()?
+        });
+        if let Some(mut price) = public.or_else(|| builtin.models.get(id).copied()) {
+            if maker == Some("anthropic") {
+                // Anthropic charges 2x the base input rate for a 1h cache write.
+                price.cache_write_1h_per_mtok = price.input_per_mtok.checked_mul(2);
+            }
+            if price.validate().is_ok() {
+                prices.insert(model.to_owned(), price);
+            }
+        }
+    }
+    prices
+}
+
 fn suggest_from_providers(
     providers: &BTreeMap<String, CatalogProvider>,
     provider_id: Option<&str>,
@@ -697,19 +795,9 @@ fn find_in_provider(
         let Some(cost) = model.cost.as_ref() else {
             return Ok(None);
         };
-        let Some(input) = cost.input else {
+        let Some(price) = cost.rates(1.0)? else {
             return Ok(None);
         };
-        let Some(output) = cost.output else {
-            return Ok(None);
-        };
-        let Some(cache_read) = cost.cache_read else {
-            return Ok(None);
-        };
-        // A catalog without a distinct cache-write class still charges those
-        // prompt tokens at the standard input rate. Preserve explicit rates,
-        // and never convert an omitted rate into a free zero.
-        let cache_write = cost.cache_write.unwrap_or(input);
         return Ok(Some(ModelPriceSuggestionView {
             model_id: if model.id.is_empty() {
                 model_key.clone()
@@ -734,11 +822,11 @@ fn find_in_provider(
             source: "models.dev".to_owned(),
             catalog_source: String::new(),
             fetched_at_ms,
-            input_per_mtok: usd_per_mtok_to_micros(input)?,
-            output_per_mtok: usd_per_mtok_to_micros(output)?,
-            cache_read_per_mtok: usd_per_mtok_to_micros(cache_read)?,
-            cache_write_per_mtok: usd_per_mtok_to_micros(cache_write)?,
-            reasoning_per_mtok: cost.reasoning.map(usd_per_mtok_to_micros).transpose()?,
+            input_per_mtok: price.input_per_mtok,
+            output_per_mtok: price.output_per_mtok,
+            cache_read_per_mtok: price.cache_read_per_mtok,
+            cache_write_per_mtok: price.cache_write_per_mtok,
+            reasoning_per_mtok: price.reasoning_per_mtok,
         }));
     }
     Ok(None)
@@ -1153,6 +1241,44 @@ mod tests {
         }
       }
     }"#;
+
+    #[test]
+    fn local_reference_prices_require_exact_ids_and_prefer_explicit_generic_rates() {
+        let nonce = getrandom::u64().unwrap();
+        let data_dir = std::env::temp_dir().join(format!("ts-local-reference-prices-{nonce:016x}"));
+        write_cache(&data_dir, CatalogCacheKind::Prices, CATALOG.as_bytes()).unwrap();
+        let configured = PriceTable {
+            models: BTreeMap::from([
+                ("gpt-6.1-sol".into(), ModelPrice::default()),
+                ("relay/gpt-6.2-sol".into(), ModelPrice::default()),
+            ]),
+            ..Default::default()
+        };
+        let prices = local_reference_prices(
+            &data_dir,
+            &configured,
+            BTreeSet::from([
+                "gpt-6.1-sol",
+                "gpt-6.2-sol",
+                "gpt-6.2-sol-fast",
+                "relay/gpt-6.2-sol",
+                "gpt-5",
+                "gpt-5-2099-01-01",
+                "claude-sonnet-4-6",
+            ]),
+        );
+        assert_eq!(prices["gpt-6.1-sol"], ModelPrice::default());
+        assert_eq!(prices["gpt-6.2-sol"].cache_read_per_mtok, 100_000);
+        assert_eq!(prices["gpt-5"].output_per_mtok, 10_000_000);
+        assert_eq!(
+            prices["claude-sonnet-4-6"].cache_write_1h_per_mtok,
+            Some(6_000_000)
+        );
+        assert!(!prices.contains_key("gpt-6.2-sol-fast"));
+        assert!(!prices.contains_key("gpt-5-2099-01-01"));
+        assert!(!prices.contains_key("relay/gpt-6.2-sol"));
+        fs::remove_dir_all(data_dir).unwrap();
+    }
 
     #[test]
     fn maps_desktop_regional_presets_to_current_catalog_namespaces() {

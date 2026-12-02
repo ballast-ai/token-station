@@ -67,7 +67,7 @@ pub struct StatsFilter<'a> {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Aggregate {
     pub requests: u64,
-    /// Native session entries have no gateway status, latency, or cost.
+    /// Native session entries have no gateway status, latency, or receipt cost.
     pub local_session_requests: u64,
     /// Failed exchanges: an error code was recorded *or* the caller saw >= 400.
     /// Both terms matter — a mid-stream failure keeps its committed 200.
@@ -261,6 +261,8 @@ pub struct LocalUsageRow {
     pub output_tokens: Option<u64>,
     pub cache_read_tokens: Option<u64>,
     pub cache_write_tokens: Option<u64>,
+    pub cache_write_5m_tokens: Option<u64>,
+    pub cache_write_1h_tokens: Option<u64>,
     pub reasoning_tokens: Option<u64>,
 }
 
@@ -281,6 +283,8 @@ pub struct DashboardQuery<'a> {
     pub trend_by: GroupBy,
     pub source: UsageSource,
     pub filter: StatsFilter<'a>,
+    /// Reference rates for native session rows, keyed by exact model ID.
+    pub local_prices: &'a BTreeMap<String, crate::pricing::ModelPrice>,
 }
 
 pub struct DashboardReport {
@@ -338,7 +342,13 @@ pub fn collect_dashboard(
                 (!row.request_id.is_empty()).then_some((agent, row.request_id.as_str()))
             })
             .collect();
-        map_local_rows(local, start_ms, query.until_ms, &identities)?
+        map_local_rows(
+            local,
+            start_ms,
+            query.until_ms,
+            &identities,
+            query.local_prices,
+        )?
     };
     enforce_stats_row_limit(rows.len().saturating_add(local_rows.len()))?;
     rows.extend(local_rows.iter());
@@ -426,6 +436,7 @@ fn map_local_rows(
     start_ms: u64,
     until_ms: u64,
     identities: &HashSet<(&str, &str)>,
+    prices: &BTreeMap<String, crate::pricing::ModelPrice>,
 ) -> Result<Vec<Row>, String> {
     if local.is_empty() {
         return Ok(Vec::new());
@@ -459,7 +470,7 @@ fn map_local_rows(
                     },
                 )
                 .map_err(|error| error.to_string())?;
-            Ok(Row {
+            let mut row = Row {
                 started_at_ms: row.observed_at_ms,
                 agent_id: Some(row.agent_id),
                 model: row.model,
@@ -477,13 +488,21 @@ fn map_local_rows(
                     output_tokens: row.output_tokens,
                     cache_read_tokens: row.cache_read_tokens,
                     cache_write_tokens: row.cache_write_tokens,
+                    cache_write_5m_tokens: row.cache_write_5m_tokens,
+                    cache_write_1h_tokens: row.cache_write_1h_tokens,
                     reasoning_tokens: row.reasoning_tokens,
                     incomplete: row.input_tokens.is_none() || row.output_tokens.is_none(),
                     ..Default::default()
                 }),
                 local_session: true,
                 ..Row::default()
-            })
+            };
+            row.cost_micros = row
+                .model
+                .as_deref()
+                .and_then(|model| prices.get(model))
+                .and_then(|price| row.complete_usage().map(|usage| price.cost_micros(&usage)));
+            Ok(row)
         })
         .collect()
 }
@@ -771,6 +790,26 @@ struct Row {
 }
 
 impl Row {
+    fn complete_usage(&self) -> Option<token_station_protocol::Usage> {
+        let (input, output) = self
+            .observation
+            .map_or((self.input_tokens, self.output_tokens), |observation| {
+                (observation.input_tokens, observation.output_tokens)
+            });
+        let mut usage = token_station_protocol::Usage {
+            input_tokens: input?,
+            output_tokens: output?,
+            cache_read_tokens: self.cache_read_tokens.unwrap_or(0),
+            cache_write_tokens: self.cache_write_tokens.unwrap_or(0),
+            reasoning_tokens: self.reasoning_tokens.unwrap_or(0),
+            ..Default::default()
+        };
+        if let Some(observation) = self.observation {
+            observation.apply(&mut usage);
+        }
+        crate::accounting::can_estimate(&usage, self.observation).then_some(usage)
+    }
+
     fn is_error(&self) -> bool {
         self.status != 499 && (self.error_code.is_some() || self.status >= 400)
     }
@@ -908,10 +947,6 @@ fn aggregate<'a>(rows: impl Iterator<Item = &'a Row>) -> Aggregate {
         bucket.reasoning_tokens = bucket
             .reasoning_tokens
             .saturating_add(row.reasoning_tokens.unwrap_or(0));
-        if row.local_session {
-            bucket.unpriced_requests += 1;
-            continue;
-        }
         // Subscription allowance has no per-request API dollar price. Keep
         // its unknown amount distinct from missing API prices or usage.
         if row.subscription_billing {
@@ -929,21 +964,7 @@ fn aggregate<'a>(rows: impl Iterator<Item = &'a Row>) -> Aggregate {
             }
         } else {
             bucket.unpriced_requests = bucket.unpriced_requests.saturating_add(1);
-            let mut usage = token_station_protocol::Usage {
-                input_tokens: input.unwrap_or(0),
-                output_tokens: output.unwrap_or(0),
-                cache_read_tokens: row.cache_read_tokens.unwrap_or(0),
-                cache_write_tokens: row.cache_write_tokens.unwrap_or(0),
-                reasoning_tokens: row.reasoning_tokens.unwrap_or(0),
-                ..token_station_protocol::Usage::default()
-            };
-            if let Some(observation) = row.observation {
-                observation.apply(&mut usage);
-            }
-            let complete_usage = input.is_some()
-                && output.is_some()
-                && crate::accounting::can_estimate(&usage, row.observation);
-            if complete_usage {
+            if row.complete_usage().is_some() {
                 bucket.missing_price_requests += 1;
             } else {
                 bucket.missing_usage_requests += 1;
@@ -975,9 +996,11 @@ fn percentage(part: u64, whole: u64) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::{
-        GroupBy, MAX_STATS_ROWS, StatsFilter, collect, enforce_stats_row_limit, parse_since,
+        DashboardQuery, GroupBy, LocalUsageRow, MAX_STATS_ROWS, StatsFilter, UsageSource, collect,
+        collect_dashboard, enforce_stats_row_limit, parse_since,
     };
     use crate::store::SqliteStore;
+    use std::collections::BTreeMap;
     use std::path::PathBuf;
     use token_station_metrics::{RecordedDecidedBy, Recorder, RequestRecord, RoutingRecord};
     use token_station_router_core::RequestFeatures;
@@ -1484,7 +1507,6 @@ mod tests {
 
     #[test]
     fn dashboard_preserves_agent_and_model_attribution_and_counts_shared_ids_once() {
-        use super::{DashboardQuery, LocalUsageRow, UsageSource, collect_dashboard};
         let path =
             std::env::temp_dir().join(format!("ts-dashboard-stats-{}.sqlite", std::process::id()));
         std::fs::remove_file(&path).ok();
@@ -1520,6 +1542,7 @@ mod tests {
             trend_by: GroupBy::Hour,
             source: UsageSource::Combined,
             filter: StatsFilter::default(),
+            local_prices: &BTreeMap::new(),
         };
         let report = collect_dashboard(&path, query, rows).unwrap();
         assert_eq!(report.usage.total.requests, 3);
@@ -1545,6 +1568,99 @@ mod tests {
         assert_eq!(local_only.usage.total.requests, 1);
         assert_eq!(local_only.usage.total.p95_latency_ms, 0);
         assert_eq!(local_only.usage.total.cost_micros, None);
+        drop(store);
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn dashboard_prices_native_token_classes_without_repricing_gateway_receipts() {
+        let path = std::env::temp_dir().join(format!(
+            "ts-stats-{}-local-prices.sqlite",
+            std::process::id()
+        ));
+        std::fs::remove_file(&path).ok();
+        let store = SqliteStore::open(&path).unwrap();
+        let mut gateway = record(1_000, 75, 200, Some("gateway"), Some((20, 5)));
+        gateway.agent_id = Some("claude-code".into());
+        gateway.request_id = "shared".into();
+        gateway.cost_micros = Some(50_000);
+        gateway.cost_kind = token_station_metrics::CostKind::Actual;
+        store.record(&gateway);
+        let local = |model: &str| LocalUsageRow {
+            agent_id: "claude-code".into(),
+            model: Some(model.into()),
+            observed_at_ms: 1_080,
+            input_tokens: Some(400_000),
+            output_tokens: Some(100_000),
+            cache_read_tokens: Some(100_000),
+            cache_write_tokens: Some(200_000),
+            cache_write_5m_tokens: Some(100_000),
+            cache_write_1h_tokens: Some(100_000),
+            reasoning_tokens: Some(25_000),
+            ..Default::default()
+        };
+        let local_prices = BTreeMap::from([
+            (
+                "priced".to_owned(),
+                crate::pricing::ModelPrice {
+                    input_per_mtok: 2_000_000,
+                    output_per_mtok: 10_000_000,
+                    cache_read_per_mtok: 100_000,
+                    cache_write_5m_per_mtok: Some(2_500_000),
+                    cache_write_1h_per_mtok: Some(4_000_000),
+                    ..Default::default()
+                },
+            ),
+            ("free".to_owned(), crate::pricing::ModelPrice::default()),
+        ]);
+        let report = collect_dashboard(
+            &path,
+            DashboardQuery {
+                cutoff_ms: None,
+                until_ms: 3_000,
+                group_by: GroupBy::Model,
+                trend_by: GroupBy::Hour,
+                source: UsageSource::Combined,
+                filter: StatsFilter::default(),
+                local_prices: &local_prices,
+            },
+            vec![
+                LocalUsageRow {
+                    request_id: Some("shared".into()),
+                    ..local("priced")
+                },
+                local("priced"),
+                local("free"),
+                local("priced-fast"),
+                LocalUsageRow {
+                    output_tokens: None,
+                    ..local("priced")
+                },
+                LocalUsageRow {
+                    cache_write_1h_tokens: Some(400_000),
+                    ..local("priced")
+                },
+            ],
+        )
+        .unwrap();
+        let total = &report.usage.total;
+        assert_eq!(total.requests, 6);
+        assert_eq!(total.priced_requests, 3);
+        assert_eq!(total.unpriced_requests, 3);
+        assert_eq!(total.missing_price_requests, 1);
+        assert_eq!(total.missing_usage_requests, 2);
+        assert_eq!(total.actual_cost_requests, 1);
+        assert_eq!(total.estimated_cost_requests, 2);
+        assert_eq!(total.cost_micros, Some(1_910_000));
+        let groups: BTreeMap<_, _> = report.usage.groups.into_iter().collect();
+        assert_eq!(groups["priced"].cost_micros, Some(1_860_000));
+        assert_eq!(groups["free"].cost_micros, Some(0));
+        assert_eq!(groups["priced-fast"].cost_micros, None);
+        assert_eq!(report.trend.groups[0].1.cost_micros, total.cost_micros);
+        assert_eq!(
+            collect(&path, None, None).unwrap().total.cost_micros,
+            Some(50_000)
+        );
         drop(store);
         std::fs::remove_file(path).unwrap();
     }

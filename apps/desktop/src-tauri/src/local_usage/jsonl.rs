@@ -451,20 +451,18 @@ fn claude_usage(bytes: &[u8], interval: Interval) -> Option<LocalUsage> {
     }
     let usage = message.usage?;
     let mut tokens = usage.tokens;
-    if tokens.cache_write_tokens.is_none() {
-        if let Some(creation) = usage.cache_creation {
-            let fields = [
-                creation.ephemeral_5m_input_tokens,
-                creation.ephemeral_1h_input_tokens,
-            ];
-            if fields.iter().any(Option::is_some) {
-                tokens.cache_write_tokens = fields
-                    .into_iter()
-                    .flatten()
-                    .try_fold(0u64, u64::checked_add)
-                    .filter(|total| *total <= MAX_TOKEN_COUNT);
-            }
-        }
+    let (cache_write_5m, cache_write_1h) = usage.cache_creation.map_or((None, None), |creation| {
+        (
+            creation.ephemeral_5m_input_tokens,
+            creation.ephemeral_1h_input_tokens,
+        )
+    });
+    if tokens.cache_write_tokens.is_none() && (cache_write_5m.is_some() || cache_write_1h.is_some())
+    {
+        tokens.cache_write_tokens = cache_write_5m
+            .unwrap_or(0)
+            .checked_add(cache_write_1h.unwrap_or(0))
+            .filter(|total| *total <= MAX_TOKEN_COUNT);
     }
     if !tokens.is_reported() {
         return None;
@@ -474,12 +472,15 @@ fn claude_usage(bytes: &[u8], interval: Interval) -> Option<LocalUsage> {
         .as_deref()
         .and_then(identity)
         .or_else(|| message.id.as_deref().and_then(identity));
-    Some(LocalUsage::new(
+    let mut row = LocalUsage::new(
         "claude-code",
         observed_at_ms,
         message.model.as_deref().and_then(identity),
         request_id,
         tokens.include_cache(),
         false,
-    ))
+    );
+    row.cache_write_5m_tokens = cache_write_5m;
+    row.cache_write_1h_tokens = cache_write_1h;
+    Some(row)
 }

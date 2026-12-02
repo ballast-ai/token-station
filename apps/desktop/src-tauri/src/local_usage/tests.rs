@@ -169,6 +169,8 @@ fn claude_stream_replays_use_native_identity_and_inclusive_input() {
     assert_eq!(result[0].input_tokens, Some(70));
     assert_eq!(result[0].output_tokens, Some(9));
     assert_eq!(result[0].cache_write_tokens, Some(10));
+    assert_eq!(result[0].cache_write_5m_tokens, Some(4));
+    assert_eq!(result[0].cache_write_1h_tokens, Some(6));
     assert_eq!(result[0].observed_at_ms, START + 1_000);
     assert!(!format!("{result:?}").contains("PRIVATE_PAYLOAD"));
 }

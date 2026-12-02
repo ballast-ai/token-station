@@ -70,6 +70,40 @@ it("places model usage above plan rows and hides only the unavailable Antigravit
   expect(screen.getByText("gemini-fixture")).toBeVisible();
 });
 
+it("shows reference cost by model and leaves missing prices outside the total", async () => {
+  const estimated = {
+    ...aggregate, local_session_requests: 1, estimated_cost_requests: 1,
+    cost_micros: 24_500_000, priced_requests: 1,
+  };
+  const unpriced = { ...aggregate, unpriced_requests: 1, missing_price_requests: 1 };
+  const grouped = {
+    by: "model",
+    total: { ...estimated, requests: 2, unpriced_requests: 1, missing_price_requests: 1 },
+    groups: [["gpt-6.2-sol", estimated], ["gpt-6.2-sol-unknown", unpriced]] as [string, typeof aggregate][],
+    empty: false,
+  };
+  vi.mocked(getUsageDashboard).mockResolvedValue({
+    usage: grouped, trend: { ...grouped, groups: [] }, upstreams: [], models: [],
+    model_agents: { "gpt-6.2-sol": ["codex"] },
+  });
+  vi.mocked(getLocalUsageSources).mockResolvedValue(["codex"]);
+  vi.mocked(getPlanQuotas).mockResolvedValue({ accounts: [], grok_plan_linked: false });
+  vi.mocked(getAgentBudgets).mockResolvedValue([]);
+  vi.mocked(listAgentRegistry).mockResolvedValue([]);
+  const onOpenManagement = vi.fn();
+  render(<UsageWorkspace onOpenManagement={onOpenManagement} />);
+
+  const model = await screen.findByText("gpt-6.2-sol");
+  expect(within(model.closest("tr")!).getByText("≈ $24.50")).toBeVisible();
+  expect(screen.getAllByText("≈ $24.50")).toHaveLength(2);
+  expect(screen.getByText("API 参考估算")).toBeVisible();
+  expect(screen.getByText(/1 次缺少价格/)).toBeVisible();
+  const unknown = screen.getByText("gpt-6.2-sol-unknown").closest("tr");
+  expect(within(unknown!).getByText("—", { selector: "td[title]" })).toBeVisible();
+  fireEvent.click(screen.getByRole("button", { name: "补充价格" }));
+  expect(onOpenManagement).toHaveBeenCalledOnce();
+});
+
 it("requests a calendar week and keeps local usage off until the selected client is enabled", async () => {
   const blank = { by: "model", total: aggregate, groups: [], empty: true };
   vi.mocked(getUsageDashboard).mockReset().mockResolvedValue({ usage: blank, trend: blank, upstreams: [], models: [] });
