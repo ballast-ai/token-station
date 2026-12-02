@@ -9,7 +9,7 @@ mod tests;
 
 use std::collections::BTreeMap;
 use std::fs;
-use std::io::{BufRead, BufReader, Read};
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
@@ -32,6 +32,7 @@ pub(crate) struct LocalUsage {
     pub(crate) model: Option<String>,
     pub(crate) observed_at_ms: u64,
     pub(crate) request_id: Option<String>,
+    pub(crate) client_message_id: Option<String>,
     pub(crate) input_tokens: Option<u64>,
     pub(crate) output_tokens: Option<u64>,
     pub(crate) cache_read_tokens: Option<u64>,
@@ -46,6 +47,8 @@ pub(crate) struct LocalUsage {
 pub(crate) struct LocalUsageReport {
     pub(crate) rows: Vec<LocalUsage>,
     pub(crate) codex_history_partial: bool,
+    pub(crate) claude_history_partial: bool,
+    pub(crate) antigravity_history_partial: bool,
 }
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
@@ -151,6 +154,7 @@ impl LocalUsage {
             model,
             observed_at_ms,
             request_id,
+            client_message_id: None,
             input_tokens: tokens.input_tokens,
             output_tokens: tokens.output_tokens,
             cache_read_tokens: tokens.cache_read_tokens,
@@ -167,6 +171,7 @@ impl LocalUsage {
         self.via_gateway |= row.via_gateway;
         self.model = self.model.take().or(row.model);
         self.request_id = self.request_id.take().or(row.request_id);
+        self.client_message_id = self.client_message_id.take().or(row.client_message_id);
         self.input_tokens = self.input_tokens.max(row.input_tokens);
         self.output_tokens = self.output_tokens.max(row.output_tokens);
         self.cache_read_tokens = self.cache_read_tokens.max(row.cache_read_tokens);
@@ -226,13 +231,14 @@ fn absolute_env(name: &str) -> Option<PathBuf> {
 pub(crate) fn collect_enabled(
     enabled: &[String],
     cutoff_ms: u64,
+    history_cutoff_ms: u64,
     until_ms: u64,
 ) -> LocalUsageReport {
     if enabled.is_empty() {
         return LocalUsageReport::default();
     }
     UsageRoots::from_process().map_or_else(LocalUsageReport::default, |roots| {
-        collect_from(&roots, enabled, cutoff_ms, until_ms)
+        collect_from_with_history(&roots, enabled, cutoff_ms, history_cutoff_ms, until_ms)
     })
 }
 
@@ -248,10 +254,27 @@ impl Interval {
     }
 }
 
+#[cfg(test)]
 fn collect_from(
     roots: &UsageRoots,
     enabled: &[String],
     cutoff_ms: u64,
+    until_ms: u64,
+) -> LocalUsageReport {
+    collect_from_with_history(
+        roots,
+        enabled,
+        cutoff_ms,
+        until_ms.saturating_sub(MAX_LOOKBACK_MS),
+        until_ms,
+    )
+}
+
+fn collect_from_with_history(
+    roots: &UsageRoots,
+    enabled: &[String],
+    cutoff_ms: u64,
+    history_cutoff_ms: u64,
     until_ms: u64,
 ) -> LocalUsageReport {
     if cutoff_ms >= until_ms {
@@ -268,15 +291,28 @@ fn collect_from(
         result.rows = scan.rows;
     }
     if enabled.iter().any(|agent| agent == "claude-code") {
-        result.rows.extend(jsonl::claude(&roots.claude, interval));
+        // Replay collapse must see the same history for each selected range.
+        // Otherwise a snapshot after midnight looks like a new request.
+        let history = Interval {
+            start_ms: history_cutoff_ms.max(until_ms.saturating_sub(MAX_LOOKBACK_MS)),
+            end_ms: until_ms,
+        };
+        let scan = jsonl::claude(&roots.claude, history, interval);
+        result.claude_history_partial = scan.partial;
+        result.rows.extend(scan.rows);
     }
     if enabled.iter().any(|agent| agent == "grok-build") {
         result.rows.extend(grok::collect(&roots.grok, interval));
     }
     if enabled.iter().any(|agent| agent == "antigravity") {
-        result.rows.extend(antigravity::collect(roots, interval));
+        let (rows, partial) = antigravity::collect(roots, interval);
+        result.rows.extend(rows);
+        result.antigravity_history_partial = partial;
     }
     result.rows = collapse_native_replays(result.rows);
+    result
+        .rows
+        .retain(|row| interval.contains(row.observed_at_ms));
     result
 }
 
@@ -337,14 +373,6 @@ struct UsageFile {
     path: PathBuf,
     changed_at_ms: u64,
     size: u64,
-}
-
-fn discover_files(
-    dir: &Path,
-    max_depth: usize,
-    relevant: impl FnMut(&Path, &fs::Metadata) -> Option<u64>,
-) -> Vec<UsageFile> {
-    discover_files_bounded(dir, max_depth, relevant).0
 }
 
 fn discover_files_bounded(
@@ -409,7 +437,7 @@ fn read_log_lines_bounded(
     path: &Path,
     remaining_bytes: &mut u64,
     max_file_bytes: u64,
-    mut handle: impl FnMut(&[u8]) -> bool,
+    handle: impl FnMut(&[u8]) -> bool,
 ) -> bool {
     let Ok(file) = open_log_file(path) else {
         return false;
@@ -417,34 +445,71 @@ fn read_log_lines_bounded(
     let Ok(metadata) = file.metadata() else {
         return false;
     };
-    let starting_budget = *remaining_bytes;
-    let limit = starting_budget.min(max_file_bytes).min(metadata.len());
-    let mut input = BufReader::with_capacity(128 * 1024, file.take(limit));
+    let limit = (*remaining_bytes).min(max_file_bytes).min(metadata.len());
+    let scan = scan_complete_lines(file.take(limit), false, handle);
+    *remaining_bytes = remaining_bytes.saturating_sub(scan.bytes);
+    scan.finished && scan.bytes == metadata.len()
+}
+
+fn read_log_window(path: &Path, start: u64, len: u64, handle: impl FnMut(&[u8]) -> bool) -> bool {
+    let Ok(mut file) = open_log_file(path) else {
+        return false;
+    };
+    let mut skip_first = false;
+    if start > 0 {
+        let mut previous = [0];
+        if file.seek(SeekFrom::Start(start - 1)).is_err() || file.read_exact(&mut previous).is_err()
+        {
+            return false;
+        }
+        skip_first = previous[0] != b'\n';
+    }
+    let scan = scan_complete_lines(file.take(len), skip_first, handle);
+    scan.finished && scan.bytes == len && !scan.oversized
+}
+
+#[derive(Default)]
+struct LineScan {
+    bytes: u64,
+    oversized: bool,
+    finished: bool,
+}
+
+fn scan_complete_lines(
+    reader: impl Read,
+    mut skip_first: bool,
+    mut handle: impl FnMut(&[u8]) -> bool,
+) -> LineScan {
+    let mut result = LineScan::default();
+    let mut input = BufReader::with_capacity(128 * 1024, reader);
     let mut line = Vec::new();
     let mut oversized = false;
     while let Ok(buffer) = input.fill_buf() {
         if buffer.is_empty() {
-            return starting_budget - *remaining_bytes == metadata.len();
+            result.finished = true;
+            break;
         }
         let end = memchr::memchr(b'\n', buffer);
         let consumed = end.map_or(buffer.len(), |position| position + 1);
         if line.len().saturating_add(consumed) > MAX_LINE_BYTES {
             oversized = true;
+            result.oversized = true;
         }
-        if !oversized {
+        if !oversized && !skip_first {
             line.extend_from_slice(&buffer[..consumed]);
         }
         input.consume(consumed);
-        *remaining_bytes = remaining_bytes.saturating_sub(consumed as u64);
+        result.bytes += consumed as u64;
         if end.is_some() {
-            if !oversized && !handle(&line) {
-                return false;
+            if !oversized && !skip_first && !handle(&line) {
+                break;
             }
             oversized = false;
+            skip_first = false;
             line.clear();
         }
     }
-    false
+    result
 }
 
 fn open_log_file(path: &Path) -> std::io::Result<fs::File> {

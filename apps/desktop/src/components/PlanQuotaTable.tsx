@@ -11,6 +11,10 @@ import "./PlanQuotaTable.css";
 const GROK_USAGE_URL = "https://grok.com/dashboard/usage";
 const QUOTA_POLL_MS = 60_000;
 
+function validTime(value: number | null): value is number {
+  return value != null && Number.isFinite(new Date(value).getTime());
+}
+
 function formatTime(value: number, language: string) {
   return new Intl.DateTimeFormat(language, {
     month: "short", day: "numeric", hour: "2-digit", minute: "2-digit",
@@ -41,7 +45,7 @@ function QuotaWindow({ item, name }: { item: PlanQuotaWindow; name: string }) {
       <div>
         {percent != null && <strong>{new Intl.NumberFormat(language, { style: "percent", maximumFractionDigits: 1 }).format(percent / 100)}</strong>}
         <span>{label}</span>
-        {item.reset_at_ms != null && Number.isFinite(item.reset_at_ms) && (
+        {validTime(item.reset_at_ms) && (
           <span>{copy("Resets", "重置", "重置", "リセット")} {formatTime(item.reset_at_ms, language)}</span>
         )}
       </div>
@@ -82,7 +86,7 @@ function PlanQuotaRow({ account, onError }: { account: PlanQuotaAccount; onError
             <DialogHeader>
               <DialogTitle>{account.label}</DialogTitle>
               <DialogDescription>
-                {account.checked_at_ms != null
+                {validTime(account.checked_at_ms)
                   ? `${copy("Last reading", "最后读数", "最後讀數", "前回の値")} ${formatTime(account.checked_at_ms, language)}`
                   : copy("Plan quota", "套餐额度", "方案額度", "プランのクォータ")}
               </DialogDescription>
@@ -147,7 +151,8 @@ export default function PlanQuotaTable() {
   const accounts = (report?.accounts ?? []).filter((account) =>
     account.provider !== "antigravity" || (account.status === "available" && account.windows.some(isReadable)),
   );
-  const lastReading = Math.max(0, ...accounts.map((account) => account.checked_at_ms ?? 0));
+  const lastReading = accounts.reduce((latest, { checked_at_ms }) =>
+    validTime(checked_at_ms) ? Math.max(latest, checked_at_ms) : latest, 0);
   const heading = copy("Plan quota", "套餐额度", "方案額度", "プランのクォータ");
 
   async function saveGrok(linked: boolean) {
@@ -170,7 +175,8 @@ export default function PlanQuotaTable() {
         <h2>{heading}</h2>
         <div className="plan-quota-actions">
           {lastReading > 0 && <span>{copy("Last reading", "最后读数", "最後讀數", "前回の値")} {formatTime(lastReading, language)}</span>}
-          <Button type="button" variant="outline" size="sm" disabled={loading} aria-busy={loading} onClick={() => void refresh(true)}>
+          <Button type="button" variant="outline" size="sm" aria-disabled={loading} aria-busy={loading}
+            onClick={() => { if (!loading) void refresh(true); }}>
             <RefreshCw aria-hidden="true" />{copy("Refresh quota", "刷新额度", "重新整理額度", "クォータを更新")}
           </Button>
           {report?.grok_plan_linked != null && <Dialog onOpenChange={(open) => { if (open) setManageError(""); }}>

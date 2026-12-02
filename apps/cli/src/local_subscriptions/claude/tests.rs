@@ -107,6 +107,7 @@ done
 printf '%s\n' "$@" > "$CLAUDE_CONFIG_DIR/args.txt"
 printf '%s\n' "${{ANTHROPIC_API_KEY-unset}}/${{ANTHROPIC_BASE_URL-unset}}" > "$CLAUDE_CONFIG_DIR/env.txt"
 if [ "$1" = "--print" ] && [ "$2" = "/usage" ]; then
+    printf '%s\n' "${{DISABLE_TELEMETRY-unset}}/${{DISABLE_ERROR_REPORTING-unset}}" > "$CLAUDE_CONFIG_DIR/usage-env.txt"
     cat "$CLAUDE_CONFIG_DIR/usage.json"
     exit 0
 fi
@@ -141,14 +142,19 @@ fn native_usage_uses_the_bound_cli_without_starting_a_conversation() {
     let (_directory, manager) = fixture_manager(text_behavior());
     fs::write(
         manager.source.join("usage.json"),
-        r#"[{"type":"system","subtype":"usage_report","rate_limits":{"limits":[{"kind":"session","percent":49,"resets_at":"2026-12-02T04:00:00Z"}]}}]"#,
+        r#"[{"type":"assistant","usage_report":{"rate_limits":{"limits":[{"kind":"session","percent":49,"resets_at":"2026-12-02T04:00:00Z"},{"kind":"weekly_scoped","scope":{"model":{"display_name":"Fixture Model"}},"percent":100}]}}}]"#,
     )
     .unwrap();
     let (account, windows) = manager.native_usage().unwrap();
     assert_eq!(account.email.as_deref(), Some("fixture@example.test"));
-    assert_eq!(windows.len(), 1);
+    assert_eq!(windows.len(), 2);
     assert!((windows[0].remaining_percent - 51.0).abs() < f64::EPSILON);
     assert!(windows[0].reset_at_ms.is_some());
+    assert_eq!(windows[1].label, "Fixture Model · 7 d");
+    assert_eq!(
+        fs::read_to_string(manager.source.join("usage-env.txt")).unwrap(),
+        "1/1\n"
+    );
     assert!(!manager.source.join("input.json").exists());
     let args = fs::read_to_string(manager.source.join("args.txt")).unwrap();
     assert!(args.starts_with("--print\n/usage\n"));

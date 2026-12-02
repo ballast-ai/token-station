@@ -241,7 +241,7 @@ impl Gateway {
         let mut render_context = json!({
             "protocol": record.protocol,
             "stream_id": format!("stream-{sequence}"),
-            "response_id": format!("msg_token_station_{sequence}"),
+            "response_id": crate::claude_correlation::translated_message_id(record, sequence),
             "model": target.model,
             "inbound_tools": inbound_tools,
         });

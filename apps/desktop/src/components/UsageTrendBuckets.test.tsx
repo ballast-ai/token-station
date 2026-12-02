@@ -1,7 +1,8 @@
 import { fireEvent, render } from "@testing-library/react";
-import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import type { AggView } from "../api";
 import UsageTrendChart, { normalizeBuckets, type UsageTrendRange } from "./UsageTrendChart";
+import UsageStackedTrend from "./UsageStackedTrend";
 
 const HOUR = 3_600_000;
 const DAY = 24 * HOUR;
@@ -173,5 +174,62 @@ describe("usage trend time boundaries", () => {
     const grid = container.querySelector(".usage-chart-grid")!;
     expect(Number(hit.getAttribute("x")) + Number(hit.getAttribute("width")) / 2)
       .toBe((Number(grid.getAttribute("x1")) + Number(grid.getAttribute("x2"))) / 2);
+  });
+
+  it("keeps sparse model bars proportional to elapsed time even without aggregate rows", () => {
+    const dates = [new Date(2025, 0, 1), new Date(2025, 0, 2), new Date(2026, 0, 1)].map((date) => date.getTime());
+    const { container } = render(<UsageStackedTrend
+      groups={[]}
+      points={dates.map((at) => [at, "fixture-model", 3])}
+      range="all"
+      nowMs={dates[2]}
+      displayName={(id) => id}
+      modelView={{ tones: new Map([["fixture-model", 0]]), highlight: "fixture-model" }}
+    />);
+    const bars = [...container.querySelectorAll<HTMLButtonElement>(".usage-stacked-bars button")];
+    expect(bars).toHaveLength(3);
+    const centers = bars.map((bar) => Number.parseFloat(bar.style.left));
+    expect((centers[2] - centers[1]) / (centers[1] - centers[0]))
+      .toBeCloseTo((dates[2] - dates[1]) / (dates[1] - dates[0]));
+  });
+});
+
+describe("nonstandard local time boundaries", () => {
+  afterEach(() => vi.unstubAllEnvs());
+
+  it("returns to midnight after a local day that began at 01:00", () => {
+    vi.stubEnv("TZ", "America/Santiago");
+    const timestamps = [
+      "2026-09-04T00:00:00-04:00", "2026-09-05T00:00:00-04:00",
+      "2026-09-06T01:00:00-03:00", "2026-09-07T00:00:00-03:00",
+      "2026-09-08T00:00:00-03:00", "2026-09-09T00:00:00-03:00",
+      "2026-09-10T00:00:00-03:00",
+    ].map(Date.parse);
+    const { buckets } = normalizeBuckets(timestamps.map((at) => [String(at), aggregate]),
+      "calendar-7d", Date.parse("2026-09-10T12:00:00-03:00"));
+    expect(buckets.map(({ timestamp }) => timestamp)).toEqual(timestamps);
+    expect(buckets.every((bucket) => bucket.aggregate === aggregate)).toBe(true);
+    const today = normalizeBuckets([], "today", Date.parse("2026-09-06T13:00:00-03:00"));
+    expect(today.buckets).toHaveLength(23);
+    expect(today.buckets[0].timestamp).toBe(timestamps[2]);
+  });
+
+  it.each([
+    ["today", "2026-10-04T15:00:00+11:00", [
+      "2026-10-04T01:00:00+10:30", "2026-10-04T02:30:00+11:00", "2026-10-04T03:00:00+11:00",
+    ]],
+    ["24h", "2026-04-05T15:00:00+10:30", [
+      "2026-04-05T01:00:00+11:00", "2026-04-05T01:30:00+10:30", "2026-04-05T02:00:00+10:30",
+    ]],
+  ] as const)("keeps every Lord Howe bucket across the half-hour offset change for %s", (range, now, starts) => {
+    vi.stubEnv("TZ", "Australia/Lord_Howe");
+    const timestamps = starts.map(Date.parse);
+    const { buckets } = normalizeBuckets(timestamps.map((at) => [String(at), aggregate]), range, Date.parse(now));
+    const first = buckets.findIndex(({ timestamp }) => timestamp === timestamps[0]);
+    expect(first).toBeGreaterThanOrEqual(0);
+    const transition = buckets.slice(first, first + timestamps.length);
+    expect(transition.map(({ timestamp }) => timestamp)).toEqual(timestamps);
+    expect(transition.every((bucket) => bucket.aggregate === aggregate)).toBe(true);
+    if (range === "today") expect(buckets).toHaveLength(24);
   });
 });

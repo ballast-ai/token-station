@@ -38,6 +38,19 @@
 .usage-stacked-bars > *, .usage-stacked-axis > * { flex: 1 1 0; min-width: 0; }
 .usage-stacked-axis { grid-column: 2; }
 .usage-stacked-axis span { text-align: center; white-space: nowrap; }
+.usage-stacked-bars[data-elapsed], .usage-stacked-axis[data-elapsed] { position: relative; }
+.usage-stacked-bars[data-elapsed] > button {
+  position: absolute;
+  inset-block: 0;
+  min-width: 1px;
+  max-width: 52px;
+  transform: translateX(-50%);
+}
+.usage-stacked-bars[data-elapsed] .usage-stacked-bar { min-width: 1px; }
+.usage-stacked-axis[data-elapsed] { min-height: 1.2em; }
+.usage-stacked-axis[data-elapsed] span { position: absolute; transform: translateX(-50%); }
+.usage-stacked-axis[data-elapsed] span[data-edge="start"] { transform: none; }
+.usage-stacked-axis[data-elapsed] span[data-edge="end"] { transform: translateX(-100%); }
 .usage-stacked-bars button {
   display: flex;
   align-items: flex-end;

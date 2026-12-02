@@ -3666,21 +3666,41 @@ impl Gateway {
         ctx.capture_agent_request(method, &inbound_url, headers, body);
 
         let mut captured_output = BoundedBody::default();
+        let mut delivered_claude_message = crate::claude_correlation::tracks_record(&record)
+            .then(crate::claude_correlation::DeliveredMessage::new);
+        let mut claude_message_digest = None;
         {
             let mut capturing_emit = |reply: Reply| {
                 match &reply {
                     Reply::BeginJson(reply) => {
+                        if let Some(delivered) = &mut delivered_claude_message {
+                            delivered.observe_json(reply.status, &reply.body);
+                        }
                         ctx.capture_agent_response_head(reply.status, false);
                         ctx.append_agent_response_body(&reply.body);
                         captured_output.push(&reply.body);
                     }
                     Reply::Chunk(chunk) => {
+                        if let Some(delivered) = &mut delivered_claude_message {
+                            delivered.observe_stream(chunk);
+                        }
                         ctx.append_agent_response_body(chunk);
                         captured_output.push(chunk);
                     }
                     Reply::BeginStream => ctx.capture_agent_response_head(200, true),
                 }
-                emit(reply)
+                let accepted = emit(reply);
+                if let Some(digest) = delivered_claude_message
+                    .as_mut()
+                    .and_then(crate::claude_correlation::DeliveredMessage::take_digest)
+                    .filter(|_| accepted)
+                {
+                    claude_message_digest = Some(digest);
+                    delivered_claude_message = None;
+                } else if !accepted {
+                    delivered_claude_message = None;
+                }
+                accepted
             };
 
             if let Some(agent) = selected {
@@ -3728,6 +3748,7 @@ impl Gateway {
             }
         }
 
+        record.claude_message_digest = claude_message_digest;
         ctx.apply_host_loop_accounting(&mut record);
         record.latency_ms = u64::try_from(clock.elapsed().as_millis()).unwrap_or(u64::MAX);
         // Snapshot request input handling even when routing or every attempt failed.

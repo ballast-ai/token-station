@@ -4433,7 +4433,7 @@ pre.block {
 .usage-refresh-button:disabled { cursor: wait; opacity: .65; }
 .usage-refresh-button.busy svg { animation: usage-spin .8s linear infinite; }
 @keyframes usage-spin { to { transform: rotate(360deg); } }
-.usage-error { margin: 0; }
+.usage-error { margin: 0; display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; }
 
 .usage-loading {
   min-height: 350px;

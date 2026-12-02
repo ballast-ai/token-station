@@ -576,6 +576,17 @@ CREATE TABLE attempts_v19 (
 
 ];
 
+// Optional, additive metadata. A v19 reader or writer can keep using the
+// receipt schema. A dashboard also accepts existing stores without this table.
+const CLAUDE_CORRELATION_SCHEMA: &str = "
+CREATE TABLE IF NOT EXISTS claude_message_correlation (
+    request_id TEXT PRIMARY KEY,
+    message_digest TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS claude_message_digest
+    ON claude_message_correlation (message_digest);
+";
+
 /// One row per exchange, flattened from `RequestRecord`.
 const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS requests (
@@ -1208,6 +1219,9 @@ impl SqliteStore {
             }
         }
 
+        connection
+            .execute_batch(CLAUDE_CORRELATION_SCHEMA)
+            .map_err(|error| format!("metrics correlation schema: {error}"))?;
         Ok(Self {
             connection: Mutex::new(connection),
             _lifecycle: lifecycle,
@@ -1337,6 +1351,12 @@ impl SqliteStore {
         if inserted == 0 {
             transaction.commit()?;
             return Ok(());
+        }
+        if let Some(digest) = &record.claude_message_digest {
+            transaction.execute(
+                "INSERT INTO claude_message_correlation (request_id, message_digest) VALUES (?1, ?2)",
+                rusqlite::params![record.request_id, digest],
+            )?;
         }
 
         if let Some(diagnostic) = record.classifier_input {

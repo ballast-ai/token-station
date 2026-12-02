@@ -1,5 +1,5 @@
 use super::*;
-use std::collections::BTreeSet;
+use std::collections::{btree_map::Entry, BTreeSet};
 
 const MAX_CODEX_BYTES: u64 = 4 * 1024 * 1024 * 1024;
 const MAX_CODEX_FILE_BYTES: u64 = 512 * 1024 * 1024;
@@ -78,23 +78,425 @@ fn irrelevant_codex_line(line: &[u8]) -> bool {
     )
 }
 
-pub(super) fn claude(root: &Path, interval: Interval) -> Vec<LocalUsage> {
-    scan_jsonl(
-        root,
-        &[("projects", 6)],
-        |_| true,
-        interval,
-        |path, remaining, rows, room| {
-            let mut found = 0;
-            read_log_lines(path, remaining, |line| {
-                if let Some(row) = claude_usage(line, interval) {
-                    rows.push(row);
-                    found += 1;
+pub(super) fn claude(root: &Path, history: Interval, selection: Interval) -> JsonlScan {
+    claude_bounded(root, history, selection, ClaudeScanLimits::default())
+}
+
+pub(super) struct ClaudeScanLimits {
+    pub(super) files: usize,
+    pub(super) file_bytes: u64,
+    pub(super) total_bytes: u64,
+    pub(super) rows: usize,
+}
+
+impl Default for ClaudeScanLimits {
+    fn default() -> Self {
+        Self {
+            files: MAX_FILES,
+            file_bytes: MAX_SCAN_FILE_BYTES,
+            total_bytes: MAX_SOURCE_BYTES,
+            rows: MAX_ROWS_PER_SOURCE,
+        }
+    }
+}
+
+pub(super) fn claude_bounded(
+    root: &Path,
+    history: Interval,
+    selection: Interval,
+    limits: ClaudeScanLimits,
+) -> JsonlScan {
+    let (files, incomplete) = discover_jsonl(root, &[("projects", 6)], |_| true, history);
+    let mut scan = JsonlScan {
+        partial: incomplete || files.len() > limits.files,
+        ..JsonlScan::default()
+    };
+    let mut bytes_left = limits.total_bytes;
+    let mut windows = Vec::new();
+    for file in files.into_iter().take(limits.files) {
+        let len = file.size.min(limits.file_bytes).min(bytes_left);
+        bytes_left -= len;
+        scan.partial |= len < file.size;
+        if len > 0 {
+            windows.push((file.path, file.size - len, len));
+        }
+    }
+
+    // Select identities with usage in the query. Keep historical usage out
+    // of the selection budget until replay dates can be resolved.
+    let mut candidates = ClaudeCandidates::default();
+    for (path, start, len) in &windows {
+        let complete = read_log_window(path, *start, *len, |line| {
+            if let Some(observation) = ClaudeObservation::parse(line, selection) {
+                if let Some(row) = observation.usage() {
+                    scan.partial |= candidates.retain(row, limits.rows);
                 }
-                found < room
+            }
+            true
+        });
+        scan.partial |= !complete;
+    }
+    scan.rows = candidates.anonymous.into_values().collect();
+    let mut usage = ClaudeUsage::from_candidates(candidates.identities.into_keys());
+    drop(candidates.ordered);
+
+    if !usage.requests.is_empty() || !usage.messages.is_empty() {
+        // Discover explicit bridges even if their snapshots have no usage.
+        // Keep only endpoints of the retained candidates to bound memory.
+        for (path, start, len) in &windows {
+            let complete = read_log_window(path, *start, *len, |line| {
+                if let Some(observation) = ClaudeObservation::parse(line, history) {
+                    usage.observe_bridge(&observation);
+                }
+                true
             });
-        },
-    )
+            scan.partial |= !complete;
+        }
+        usage.include_linked_endpoints();
+
+        // With both endpoints in scope, read actual usage and test their
+        // evidence against all observed pairs before assigning report dates.
+        for (path, start, len) in &windows {
+            let complete = read_log_window(path, *start, *len, |line| {
+                if let Some(observation) = ClaudeObservation::parse(line, history) {
+                    usage.record(observation);
+                }
+                true
+            });
+            scan.partial |= !complete;
+        }
+    }
+
+    scan.partial |= usage.history_budget.exceeded;
+    scan.rows.extend(
+        usage
+            .into_rows()
+            .into_iter()
+            .filter(|row| selection.contains(row.observed_at_ms)),
+    );
+    if scan.rows.len() > limits.rows {
+        scan.rows
+            .sort_by_key(|row| std::cmp::Reverse(row.observed_at_ms));
+        scan.rows.truncate(limits.rows);
+        scan.partial = true;
+    }
+    scan
+}
+
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
+enum ClaudeIdentity {
+    Request(String, ClaudeRawVariant),
+    Message(String, Option<String>),
+}
+
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct ClaudeRawVariant {
+    message_id: Option<String>,
+    model: Option<String>,
+}
+
+impl ClaudeRawVariant {
+    fn from_usage(row: &LocalUsage) -> Self {
+        Self {
+            message_id: row.client_message_id.clone(),
+            model: row.model.clone(),
+        }
+    }
+}
+
+#[derive(Default)]
+struct ClaudeCandidates {
+    identities: BTreeMap<ClaudeIdentity, u64>,
+    ordered: BTreeSet<(u64, ClaudeIdentity)>,
+    anonymous: BTreeMap<(u64, usize), LocalUsage>,
+    sequence: usize,
+}
+
+impl ClaudeCandidates {
+    /// Return true when a potential selected record was dropped at a cap.
+    fn retain(&mut self, row: LocalUsage, max_rows: usize) -> bool {
+        let at = row.observed_at_ms;
+        let key = if let Some(id) = row.request_id.as_ref() {
+            ClaudeIdentity::Request(id.clone(), ClaudeRawVariant::from_usage(&row))
+        } else if let Some(id) = &row.client_message_id {
+            ClaudeIdentity::Message(id.clone(), row.model.clone())
+        } else {
+            self.anonymous.insert((at, self.sequence), row);
+            self.sequence += 1;
+            if self.anonymous.len() > max_rows {
+                self.anonymous.pop_first();
+                return true;
+            }
+            return false;
+        };
+
+        match self.identities.entry(key.clone()) {
+            Entry::Occupied(entry) if *entry.get() >= at => return false,
+            Entry::Occupied(mut entry) => {
+                self.ordered.remove(&(entry.insert(at), key.clone()));
+            }
+            Entry::Vacant(entry) => {
+                entry.insert(at);
+            }
+        }
+        self.ordered.insert((at, key));
+        if self.identities.len() > max_rows.saturating_mul(2) {
+            if let Some((_, oldest)) = self.ordered.pop_first() {
+                self.identities.remove(&oldest);
+            }
+            return true;
+        }
+        false
+    }
+}
+
+#[derive(Default)]
+enum ClaudeEvidence {
+    #[default]
+    Missing,
+    Unique(String),
+    Conflicting,
+}
+
+impl ClaudeEvidence {
+    fn observe(&mut self, value: &str) {
+        match self {
+            Self::Missing => *self = Self::Unique(value.to_owned()),
+            Self::Unique(prior) if prior != value => *self = Self::Conflicting,
+            _ => {}
+        }
+    }
+
+    fn unique(&self) -> Option<&str> {
+        match self {
+            Self::Unique(value) => Some(value),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Default)]
+struct ClaudeRawUsage {
+    messages: ClaudeEvidence,
+    models: ClaudeEvidence,
+    variants: BTreeMap<ClaudeRawVariant, Option<LocalUsage>>,
+    row: Option<LocalUsage>,
+}
+
+#[derive(Default)]
+struct ClaudeMessageUsage {
+    requests: ClaudeEvidence,
+    models: BTreeMap<Option<String>, Option<LocalUsage>>,
+}
+
+#[derive(Default)]
+struct ClaudeUsage {
+    requests: BTreeMap<String, ClaudeRawUsage>,
+    messages: BTreeMap<String, ClaudeMessageUsage>,
+    history_budget: ClaudeHistoryBudget,
+}
+
+#[derive(Default)]
+struct ClaudeHistoryBudget {
+    variants: usize,
+    exceeded: bool,
+}
+
+impl ClaudeHistoryBudget {
+    fn retain<Key: Ord>(
+        &mut self,
+        variants: &mut BTreeMap<Key, Option<LocalUsage>>,
+        variant: Key,
+        row: LocalUsage,
+    ) {
+        match variants.entry(variant) {
+            Entry::Occupied(mut entry) => merge_claude_usage(entry.get_mut(), row),
+            Entry::Vacant(entry) => {
+                // Selected variants already have a slot. Bound additional
+                // history without evicting observations in the report range.
+                if self.variants < MAX_ROWS_PER_SOURCE {
+                    self.variants += 1;
+                    entry.insert(Some(row));
+                } else {
+                    self.exceeded = true;
+                }
+            }
+        }
+    }
+}
+
+impl ClaudeUsage {
+    fn from_candidates(candidates: impl IntoIterator<Item = ClaudeIdentity>) -> Self {
+        let mut usage = Self::default();
+        for candidate in candidates {
+            match candidate {
+                ClaudeIdentity::Request(id, variant) => {
+                    usage
+                        .requests
+                        .entry(id)
+                        .or_default()
+                        .variants
+                        .insert(variant, None);
+                }
+                ClaudeIdentity::Message(id, model) => {
+                    usage
+                        .messages
+                        .entry(id)
+                        .or_default()
+                        .models
+                        .insert(model, None);
+                }
+            }
+        }
+        usage
+    }
+
+    fn observe_bridge(&mut self, observation: &ClaudeObservation) {
+        let (Some(request_id), Some(message_id)) = (
+            observation.raw_request_id.as_deref(),
+            observation.client_message_id.as_deref(),
+        ) else {
+            return;
+        };
+        if let Some(request) = self.requests.get_mut(request_id) {
+            request.messages.observe(message_id);
+        }
+        if let Some(message) = self.messages.get_mut(message_id) {
+            message.requests.observe(request_id);
+        }
+    }
+
+    fn include_linked_endpoints(&mut self) {
+        // Add the mutually checked endpoints at most once. If a raw ID or
+        // message has several explicit endpoints, it cannot anchor an alias.
+        for id in self
+            .requests
+            .values()
+            .filter_map(|request| request.messages.unique())
+        {
+            self.messages.entry(id.to_owned()).or_default();
+        }
+        for id in self
+            .messages
+            .values()
+            .filter_map(|message| message.requests.unique())
+        {
+            self.requests.entry(id.to_owned()).or_default();
+        }
+    }
+
+    fn record(&mut self, observation: ClaudeObservation) {
+        self.observe_bridge(&observation);
+        if let Some(id) = observation.raw_request_id.as_deref() {
+            if let Some(request) = self.requests.get_mut(id) {
+                if let Some(model) = observation.model.as_deref().and_then(identity) {
+                    request.models.observe(&model);
+                }
+                if let Some(row) = observation.usage() {
+                    let variant = ClaudeRawVariant::from_usage(&row);
+                    self.history_budget
+                        .retain(&mut request.variants, variant, row);
+                }
+            }
+        } else if let Some(message) = observation
+            .client_message_id
+            .as_deref()
+            .and_then(|id| self.messages.get_mut(id))
+        {
+            let Some(row) = observation.usage() else {
+                return;
+            };
+            self.history_budget
+                .retain(&mut message.models, row.model.clone(), row);
+        }
+    }
+
+    fn into_rows(mut self) -> Vec<LocalUsage> {
+        let mut rows = Vec::new();
+        for request in self.requests.values_mut() {
+            request.resolve_variants(&mut rows);
+        }
+        for (id, mut message) in self.messages {
+            message.models.retain(|_, row| row.is_some());
+            let request = (!self.history_budget.exceeded)
+                .then(|| message.requests.unique())
+                .flatten()
+                .and_then(|request_id| {
+                    self.requests
+                        .get_mut(request_id)
+                        .map(|row| (request_id, row))
+                })
+                .filter(|(_, request)| {
+                    !request.has_conflict() && request.messages.unique() == Some(id.as_str())
+                });
+            if let Some((request_id, request)) = request {
+                for mut row in message.models.into_values().flatten() {
+                    let model_matches = request
+                        .models
+                        .unique()
+                        .is_some_and(|model| row.model.as_deref() == Some(model));
+                    if model_matches {
+                        row.request_id = Some(request_id.to_owned());
+                        merge_claude_usage(&mut request.row, row);
+                    } else {
+                        row.client_message_id = None;
+                        rows.push(row);
+                    }
+                }
+                if let Some(row) = &mut request.row {
+                    row.client_message_id = Some(id);
+                }
+            } else {
+                let can_correlate = !self.history_budget.exceeded
+                    && matches!(message.requests, ClaudeEvidence::Missing);
+                let use_message_id = can_correlate && message.models.len() == 1;
+                for mut row in message.models.into_values().flatten() {
+                    if !use_message_id {
+                        row.client_message_id = None;
+                    }
+                    rows.push(row);
+                }
+            }
+        }
+        rows.extend(self.requests.into_values().filter_map(|request| {
+            let mut row = request.row?;
+            if let Some(model) = request.models.unique() {
+                row.model = Some(model.to_owned());
+            }
+            Some(row)
+        }));
+        rows
+    }
+}
+
+impl ClaudeRawUsage {
+    fn has_conflict(&self) -> bool {
+        matches!(self.messages, ClaudeEvidence::Conflicting)
+            || matches!(self.models, ClaudeEvidence::Conflicting)
+    }
+
+    fn resolve_variants(&mut self, rows: &mut Vec<LocalUsage>) {
+        let conflicting = self.has_conflict();
+        for mut row in std::mem::take(&mut self.variants).into_values().flatten() {
+            row.client_message_id = None;
+            if conflicting {
+                // The shared raw ID cannot distinguish these observations.
+                // Keep each variant's counters and date without linking it.
+                row.request_id = None;
+                rows.push(row);
+            } else {
+                merge_claude_usage(&mut self.row, row);
+            }
+        }
+    }
+}
+
+fn merge_claude_usage(target: &mut Option<LocalUsage>, row: LocalUsage) {
+    if let Some(prior) = target {
+        prior.apply_replay(row);
+    } else {
+        *target = Some(row);
+    }
 }
 
 pub(super) fn scan_jsonl(
@@ -132,30 +534,12 @@ fn scan_jsonl_bounded(
     mut remaining_bytes: u64,
     mut parse: impl FnMut(&Path, &mut u64, &mut Vec<LocalUsage>, usize) -> bool,
 ) -> JsonlScan {
-    let mut scan = JsonlScan::default();
-    let Ok(root) = root.canonicalize() else {
-        return scan;
+    let (files, partial) = discover_jsonl(root, subdirectories, file_matches, interval);
+    let mut scan = JsonlScan {
+        partial,
+        ..JsonlScan::default()
     };
-    let mut files = Vec::new();
-    for (subdirectory, depth) in subdirectories {
-        let source = root.join(subdirectory);
-        let (discovered, partial) = discover_files_bounded(&source, *depth, |path, metadata| {
-            let touched = metadata_modified_ms(metadata);
-            (path.extension()? == "jsonl"
-                && file_matches(path.strip_prefix(&source).ok()?)
-                && touched >= interval.start_ms)
-                .then_some(touched)
-        });
-        files.extend(discovered);
-        scan.partial |= partial;
-    }
-    files.sort_unstable_by(|a, b| {
-        b.changed_at_ms
-            .cmp(&a.changed_at_ms)
-            .then_with(|| a.path.cmp(&b.path))
-    });
-    scan.partial |= files.len() > MAX_FILES;
-    for file in files.into_iter().take(MAX_FILES) {
+    for file in files {
         if remaining_bytes == 0 || scan.rows.len() >= MAX_ROWS_PER_SOURCE {
             scan.partial = true;
             break;
@@ -164,6 +548,39 @@ fn scan_jsonl_bounded(
         scan.partial |= !parse(&file.path, &mut remaining_bytes, &mut scan.rows, room);
     }
     scan
+}
+
+fn discover_jsonl(
+    root: &Path,
+    subdirectories: &[(&str, usize)],
+    file_matches: impl Fn(&Path) -> bool,
+    interval: Interval,
+) -> (Vec<UsageFile>, bool) {
+    let Ok(root) = root.canonicalize() else {
+        return (Vec::new(), false);
+    };
+    let mut files = Vec::new();
+    let mut partial = false;
+    for (subdirectory, depth) in subdirectories {
+        let source = root.join(subdirectory);
+        let (discovered, bounded) = discover_files_bounded(&source, *depth, |path, metadata| {
+            let touched = metadata_modified_ms(metadata);
+            (path.extension()? == "jsonl"
+                && file_matches(path.strip_prefix(&source).ok()?)
+                && touched >= interval.start_ms)
+                .then_some(touched)
+        });
+        files.extend(discovered);
+        partial |= bounded;
+    }
+    files.sort_unstable_by(|a, b| {
+        b.changed_at_ms
+            .cmp(&a.changed_at_ms)
+            .then_with(|| a.path.cmp(&b.path))
+    });
+    partial |= files.len() > MAX_FILES;
+    files.truncate(MAX_FILES);
+    (files, partial)
 }
 
 #[derive(Default, Deserialize)]
@@ -568,48 +985,69 @@ struct ClaudeCacheCreation {
     ephemeral_1h_input_tokens: Option<u64>,
 }
 
-fn claude_usage(bytes: &[u8], interval: Interval) -> Option<LocalUsage> {
-    let event: ClaudeLine = serde_json::from_slice(bytes).ok()?;
-    if event.kind != "assistant" {
-        return None;
+struct ClaudeObservation {
+    observed_at_ms: u64,
+    raw_request_id: Option<String>,
+    client_message_id: Option<String>,
+    model: Option<String>,
+    usage: Option<ClaudeTokens>,
+}
+
+impl ClaudeObservation {
+    fn parse(bytes: &[u8], interval: Interval) -> Option<Self> {
+        let event: ClaudeLine = serde_json::from_slice(bytes).ok()?;
+        if event.kind != "assistant" {
+            return None;
+        }
+        let observed_at_ms = timestamp(&event.timestamp).filter(|at| interval.contains(*at))?;
+        let message = event.message?;
+        if message.model.as_deref() == Some("<synthetic>") {
+            return None;
+        }
+        Some(Self {
+            observed_at_ms,
+            raw_request_id: event.request_id.as_deref().and_then(identity),
+            client_message_id: message.id.as_deref().and_then(identity),
+            model: message.model,
+            usage: message.usage,
+        })
     }
-    let observed_at_ms = timestamp(&event.timestamp).filter(|at| interval.contains(*at))?;
-    let message = event.message?;
-    if message.model.as_deref() == Some("<synthetic>") {
-        return None;
+
+    fn usage(&self) -> Option<LocalUsage> {
+        let usage = self.usage.as_ref()?;
+        let mut tokens = usage.tokens;
+        let (cache_write_5m, cache_write_1h) =
+            usage
+                .cache_creation
+                .as_ref()
+                .map_or((None, None), |creation| {
+                    (
+                        creation.ephemeral_5m_input_tokens,
+                        creation.ephemeral_1h_input_tokens,
+                    )
+                });
+        if tokens.cache_write_tokens.is_none()
+            && (cache_write_5m.is_some() || cache_write_1h.is_some())
+        {
+            tokens.cache_write_tokens = cache_write_5m
+                .unwrap_or(0)
+                .checked_add(cache_write_1h.unwrap_or(0))
+                .filter(|total| *total <= MAX_TOKEN_COUNT);
+        }
+        if !tokens.is_reported() {
+            return None;
+        }
+        let mut row = LocalUsage::new(
+            "claude-code",
+            self.observed_at_ms,
+            self.model.as_deref().and_then(identity),
+            self.raw_request_id.clone(),
+            tokens.include_cache(),
+            false,
+        );
+        row.cache_write_5m_tokens = cache_write_5m;
+        row.cache_write_1h_tokens = cache_write_1h;
+        row.client_message_id.clone_from(&self.client_message_id);
+        Some(row)
     }
-    let usage = message.usage?;
-    let mut tokens = usage.tokens;
-    let (cache_write_5m, cache_write_1h) = usage.cache_creation.map_or((None, None), |creation| {
-        (
-            creation.ephemeral_5m_input_tokens,
-            creation.ephemeral_1h_input_tokens,
-        )
-    });
-    if tokens.cache_write_tokens.is_none() && (cache_write_5m.is_some() || cache_write_1h.is_some())
-    {
-        tokens.cache_write_tokens = cache_write_5m
-            .unwrap_or(0)
-            .checked_add(cache_write_1h.unwrap_or(0))
-            .filter(|total| *total <= MAX_TOKEN_COUNT);
-    }
-    if !tokens.is_reported() {
-        return None;
-    }
-    let request_id = event
-        .request_id
-        .as_deref()
-        .and_then(identity)
-        .or_else(|| message.id.as_deref().and_then(identity));
-    let mut row = LocalUsage::new(
-        "claude-code",
-        observed_at_ms,
-        message.model.as_deref().and_then(identity),
-        request_id,
-        tokens.include_cache(),
-        false,
-    );
-    row.cache_write_5m_tokens = cache_write_5m;
-    row.cache_write_1h_tokens = cache_write_1h;
-    Some(row)
 }

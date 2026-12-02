@@ -401,18 +401,23 @@ pub(crate) fn set_model_price(
             current.version
         ));
     }
-    let next = current.next_with_model(
-        &model,
-        ModelPrice {
-            cache_write_5m_per_mtok,
-            cache_write_1h_per_mtok,
-            input_per_mtok,
-            output_per_mtok,
-            cache_read_per_mtok,
-            cache_write_per_mtok,
-            reasoning_per_mtok,
-        },
-    )?;
+    let mut price = ModelPrice {
+        cache_write_5m_per_mtok,
+        cache_write_1h_per_mtok,
+        input_per_mtok,
+        output_per_mtok,
+        cache_read_per_mtok,
+        cache_write_per_mtok,
+        reasoning_per_mtok,
+    };
+    if PriceTable::builtin().models.get(&model) == Some(&price)
+        && price.cache_write_1h_per_mtok.is_none()
+    {
+        // Pin the existing fallback in the price row. The saved configuration
+        // itself distinguishes this explicit rate from an untouched seed.
+        price.cache_write_1h_per_mtok = Some(price.cache_write_per_mtok);
+    }
+    let next = current.next_with_model(&model, price)?;
     save_manual_price_edit(&mut inner, &model, false, &next)?;
     Ok(next)
 }

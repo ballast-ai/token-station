@@ -857,12 +857,16 @@ export interface UsageDashboardQuery {
 export interface UsageDashboardView {
   usage: StatsView;
   trend: StatsView;
+  report_as_of_ms?: number;
   upstreams: string[];
   models: string[];
   model_agents?: Record<string, string[]>;
   trend_agents?: [number, string, number][];
   trend_models?: [number, string, number][];
   codex_history_partial?: boolean;
+  claude_history_partial?: boolean;
+  antigravity_history_partial?: boolean;
+  claude_legacy_correlation_partial?: boolean;
 }
 
 export interface PlanQuotaWindow {

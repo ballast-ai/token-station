@@ -603,6 +603,8 @@ fn read_usage_command(reference: &Reference, deadline: Instant) -> Result<Vec<Us
     // Claude Code serves /usage locally. This flag would disable its usage read.
     command
         .env_remove("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC")
+        .env("DISABLE_TELEMETRY", "1")
+        .env("DISABLE_ERROR_REPORTING", "1")
         .args([
             "--print",
             "/usage",
@@ -652,10 +654,7 @@ fn parse_usage_report(response: &Value, observed_at_ms: u64) -> Vec<UsageWindow>
     };
     let mut result = BTreeMap::new();
     for event in messages {
-        if event["type"] != "usage_report" && event["subtype"] != "usage_report" {
-            continue;
-        }
-        let Some(windows) = event["rate_limits"]["limits"].as_array() else {
+        let Some(windows) = structured_usage_limits(event) else {
             continue;
         };
         for window in windows.iter().take(32) {
@@ -663,11 +662,7 @@ fn parse_usage_report(response: &Value, observed_at_ms: u64) -> Vec<UsageWindow>
                 Some("session") => "5 h".into(),
                 Some("weekly_all") => "7 d".into(),
                 Some("weekly_scoped") => {
-                    let Some(model) = window["model"].as_str().filter(|model| {
-                        !model.is_empty()
-                            && model.len() <= 160
-                            && !model.chars().any(char::is_control)
-                    }) else {
+                    let Some(model) = scoped_model_display_name(window) else {
                         continue;
                     };
                     format!("{model} · 7 d")
@@ -744,6 +739,27 @@ fn parse_usage_report(response: &Value, observed_at_ms: u64) -> Vec<UsageWindow>
         }
     }
     result.into_values().collect()
+}
+
+fn structured_usage_limits(event: &Value) -> Option<&Vec<Value>> {
+    if event["type"] == "usage_report" || event["subtype"] == "usage_report" {
+        event["rate_limits"]["limits"].as_array()
+    } else if event["type"] == "assistant" {
+        event["usage_report"]["rate_limits"]["limits"]
+            .as_array()
+            .or_else(|| event["message"]["usage_report"]["rate_limits"]["limits"].as_array())
+    } else {
+        None
+    }
+}
+
+fn scoped_model_display_name(window: &Value) -> Option<&str> {
+    [&window["scope"]["model"]["display_name"], &window["model"]]
+        .into_iter()
+        .filter_map(Value::as_str)
+        .find(|model| {
+            !model.trim().is_empty() && model.len() <= 160 && !model.chars().any(char::is_control)
+        })
 }
 
 #[cfg(test)]

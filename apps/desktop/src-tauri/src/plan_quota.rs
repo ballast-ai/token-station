@@ -26,6 +26,7 @@ const MIN_REFRESH_MS: u64 = 10_000;
 const MINUTE_MS: u64 = 60_000;
 const HOUR_MS: u64 = 60 * MINUTE_MS;
 const DAY_MS: u64 = 24 * HOUR_MS;
+const MAX_DISPLAY_TIMESTAMP_MS: u64 = 8_640_000_000_000_000;
 
 #[derive(Debug, Clone, Serialize)]
 pub(crate) struct PlanWindow {
@@ -269,7 +270,7 @@ fn service_label(provider: &str) -> &'static str {
 fn usage_url(provider: &str) -> Option<&'static str> {
     match provider {
         "codex" => Some("https://chatgpt.com/codex/settings/usage"),
-        "chatgpt" => Some("https://chatgpt.com/"),
+        "chatgpt" => Some("https://chatgpt.com/settings/usage"),
         "claude-code" => Some("https://claude.ai/settings/usage"),
         "copilot" => Some("https://github.com/settings/billing"),
         _ => None,
@@ -352,7 +353,8 @@ fn gateway_reading(snapshot: &Value, upstream: &str) -> Option<Reading> {
             let reset_at_ms = window["ms_until_reset"]
                 .as_u64()
                 .filter(|delta| *delta > 0 && *delta != u64::MAX)
-                .and_then(|delta| snapshot_at.checked_add(delta));
+                .and_then(|delta| snapshot_at.checked_add(delta))
+                .filter(valid_display_timestamp);
             Some(PlanWindow {
                 label,
                 remaining_percent: f64::from(remaining) / 10.0,
@@ -379,7 +381,7 @@ fn from_native_windows(windows: Vec<local_subscriptions::UsageWindow>) -> Readin
             .map(|window| PlanWindow {
                 label: window.label,
                 remaining_percent: window.remaining_percent,
-                reset_at_ms: window.reset_at_ms,
+                reset_at_ms: window.reset_at_ms.filter(valid_display_timestamp),
             })
             .collect(),
         stale: false,
@@ -423,17 +425,9 @@ fn read_native_claude(data_dir: &Path) -> NativeProbe<ClaudeReading> {
 }
 
 fn same_codex_account(left: &codex::CodexReading, right: &codex::CodexReading) -> bool {
-    match (&left.account_id, &right.account_id) {
-        (Some(left), Some(right)) => left == right,
-        (None, None) => {
-            left.user_id.is_some()
-                && left.user_id == right.user_id
-                && left.email == right.email
-                && left.workspace_name.is_some()
-                && left.workspace_name == right.workspace_name
-        }
-        _ => false,
-    }
+    left.account_id
+        .as_ref()
+        .is_some_and(|id| right.account_id.as_ref() == Some(id))
 }
 
 fn update_native<T>(
@@ -540,6 +534,7 @@ fn prefer_native_reading(plan: &Plan, cache: &ReadCache) -> Option<Reading> {
     match plan.provider {
         "codex" => {
             let native = cache.codex.as_ref()?;
+            native.account_id.as_ref()?;
             let matches = native_codex_matches(plan, native)
                 || (plan.upstreams.is_empty() && plan.id == native_codex_plan(native).id);
             matches.then(|| native.reading.clone())
@@ -750,6 +745,10 @@ fn clean_text(value: &Value) -> Option<&str> {
     })
 }
 
+fn valid_display_timestamp(value: &u64) -> bool {
+    (1..=MAX_DISPLAY_TIMESTAMP_MS).contains(value)
+}
+
 fn codex_bucket<'a>(
     bucket: &'a Value,
     name: Option<&'a str>,
@@ -776,7 +775,8 @@ fn codex_bucket<'a>(
             reset_at_ms: window["resetsAt"]
                 .as_u64()
                 .filter(|seconds| *seconds > 0)
-                .and_then(|secs| secs.checked_mul(1000)),
+                .and_then(|secs| secs.checked_mul(1000))
+                .filter(valid_display_timestamp),
         })
     })
 }

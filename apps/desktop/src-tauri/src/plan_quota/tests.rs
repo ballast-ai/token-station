@@ -159,7 +159,16 @@ fn codex_without_workspace_id_never_reuses_another_workspaces_reading() {
     assert!(prefer_native_reading(&plans[0], &cache).is_none());
     add_native_plans(&mut plans, &cache);
     let old = plans.pop().unwrap();
-    assert!(prefer_native_reading(&old, &cache).is_some());
+    assert!(prefer_native_reading(&old, &cache).is_none());
+    // An identical user, email, and workspace name still cannot prove that
+    // another native read came from the same workspace.
+    update_native(
+        &mut cache.codex,
+        NativeProbe::Ready(native("workspace alpha", vec![])),
+        |native| &mut native.reading,
+        same_codex_account,
+    );
+    assert!(cache.codex.as_ref().unwrap().reading.windows.is_empty());
     update_native(
         &mut cache.codex,
         NativeProbe::Ready(native("workspace beta", vec![])),
@@ -272,6 +281,28 @@ fn estimated_windows_and_provider_credit_balances_do_not_become_subscriptions() 
     let reading = read(generic_account("authoritative", 18_000_000)).unwrap();
     assert_eq!(reading.windows[0].remaining_percent, 44.4);
     assert_eq!(reading.windows[0].reset_at_ms, Some(now + 2000));
+}
+
+#[test]
+fn quota_snapshot_discards_reset_timestamps_outside_the_display_range() {
+    let value = json!({
+        "rateLimits":{"primary":{"usedPercent":25,"resetsAt":8_640_000_000_001_u64}}
+    });
+    assert!(codex_windows(&value)[0].reset_at_ms.is_none());
+    let value = json!({
+        "now_ms":2,
+        "accounts":[{
+            "upstream":"account","source":"authoritative","provider_observed_at_ms":1,
+            "windows":[{"len_ms":3_600_000,"remaining_permille":444,"ms_until_reset":MAX_DISPLAY_TIMESTAMP_MS}]
+        }]
+    });
+    assert!(gateway_reading(&value, "account").unwrap().windows[0]
+        .reset_at_ms
+        .is_none());
+    assert_eq!(
+        usage_url("chatgpt"),
+        Some("https://chatgpt.com/settings/usage")
+    );
 }
 
 #[test]

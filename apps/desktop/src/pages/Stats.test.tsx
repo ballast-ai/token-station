@@ -386,7 +386,8 @@ describe("usage dashboard and display-only Agent budgets", () => {
     });
 
     await user.click(refresh);
-    expect(refresh).toBeDisabled();
+    expect(refresh).toHaveAttribute("aria-disabled", "true");
+    expect(refresh).toHaveFocus();
     expect(refresh).toHaveAttribute("aria-busy", "true");
     expect(screen.getByText("1,500")).toBeInTheDocument();
 
@@ -396,7 +397,7 @@ describe("usage dashboard and display-only Agent budgets", () => {
       await Promise.all(pending.map(({ request }) => request.promise));
     });
 
-    await waitFor(() => expect(refresh).not.toBeDisabled());
+    await waitFor(() => expect(refresh).toHaveAttribute("aria-disabled", "false"));
     expect(refresh).toHaveAttribute("aria-busy", "false");
     expect(screen.getAllByTitle("2,333").length).toBeGreaterThan(0);
   });
@@ -494,16 +495,16 @@ describe("usage dashboard and display-only Agent budgets", () => {
       await Promise.resolve();
     });
 
-    expect(refresh).toBeDisabled();
+    expect(refresh).toHaveAttribute("aria-disabled", "true");
 
     await act(async () => {
       for (const sibling of siblings) sibling.resolve(statsView("agent"));
       await Promise.all(siblings.map(({ promise }) => promise));
     });
-    await waitFor(() => expect(refresh).not.toBeDisabled());
-    expect(within(screen.getByTestId("error-toast-viewport")).getByText(
-      "操作失败：stats failed",
-    )).toBeInTheDocument();
+    await waitFor(() => expect(refresh).toHaveAttribute("aria-disabled", "false"));
+    expect(screen.getByRole("alert")).toHaveTextContent("操作失败：stats failed");
+    expect(screen.getByText("1,500")).toBeVisible();
+    expect(screen.getByRole("button", { name: "重试" })).toBeEnabled();
   });
 
   it("does not start a queued refresh after the page unmounts", async () => {

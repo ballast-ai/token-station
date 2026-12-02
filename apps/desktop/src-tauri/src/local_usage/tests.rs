@@ -289,6 +289,469 @@ fn claude_stream_replays_use_native_identity_and_inclusive_input() {
 }
 
 #[test]
+fn claude_cross_midnight_replay_keeps_the_same_bucket_across_queries() {
+    let (_temp, roots) = fixture("claude-midnight");
+    let row = |time, output| {
+        json!({
+            "timestamp": time, "type": "assistant", "requestId": "req_native",
+            "message": {"id": "msg_native", "model": "claude-fixture",
+              "usage": {"input_tokens": 20, "output_tokens": output}}
+        })
+    };
+    usage_lines(
+        &roots.claude.join("projects/example/cross-midnight.jsonl"),
+        &[
+            row("2026-05-31T23:59:59Z", 1),
+            row("2026-06-01T00:00:02Z", 5),
+        ],
+    );
+    let sources = ["claude-code".into()];
+    let both = collect_from(&roots, &sources, START - 86_400_000, END).rows;
+    let today = collect_from(&roots, &sources, START, END).rows;
+    assert_eq!(both.len(), 1);
+    assert_eq!(both[0].observed_at_ms, START - 1_000);
+    assert_eq!(both[0].output_tokens, Some(5));
+    assert_eq!(both[0].client_message_id.as_deref(), Some("msg_native"));
+    assert!(today.is_empty());
+}
+
+fn claude_fixture_row(time: &str, request: &str, output: u64) -> serde_json::Value {
+    json!({
+        "timestamp": time, "type": "assistant", "requestId": request,
+        "message": {"id": "msg_native", "model": "claude-fixture",
+            "usage": {"input_tokens": 20, "output_tokens": output}}
+    })
+}
+
+fn claude_fixture_intervals() -> (Interval, Interval) {
+    (
+        Interval {
+            start_ms: START - 86_400_000,
+            end_ms: END,
+        },
+        Interval {
+            start_ms: START,
+            end_ms: END,
+        },
+    )
+}
+
+#[test]
+fn claude_reused_client_message_id_is_ambiguous_before_the_date_filter() {
+    let (_temp, roots) = fixture("claude-shared-message");
+    usage_lines(
+        &roots.claude.join("projects/example/a-today.jsonl"),
+        &[
+            claude_fixture_row("2026-06-01T00:00:01Z", "req_today", 3),
+            claude_fixture_row("2026-06-01T00:00:02Z", "req_today", 7),
+        ],
+    );
+    usage_lines(
+        &roots.claude.join("projects/example/z-yesterday.jsonl"),
+        &[claude_fixture_row(
+            "2026-05-31T23:59:59Z",
+            "req_yesterday",
+            5,
+        )],
+    );
+    let sources = ["claude-code".into()];
+    let today = collect_from(&roots, &sources, START, END).rows;
+    assert_eq!(today.len(), 1);
+    assert_eq!(today[0].request_id.as_deref(), Some("req_today"));
+    assert_eq!(today[0].observed_at_ms, START + 1_000);
+    assert_eq!(today[0].output_tokens, Some(7));
+    assert_eq!(today[0].client_message_id, None);
+    let both = collect_from(&roots, &sources, START - 86_400_000, END).rows;
+    assert_eq!(both.len(), 2);
+    assert_eq!(both[0].request_id.as_deref(), Some("req_yesterday"));
+    assert_eq!(both[0].output_tokens, Some(5));
+    assert_eq!(both[0].client_message_id, None);
+    assert_eq!(both[1], today[0]);
+}
+
+#[test]
+fn claude_reused_raw_request_preserves_conflicting_variants_across_dates() {
+    for (today_message, today_model) in [
+        ("msg_other", "claude-fixture"),
+        ("msg_native", "claude-other"),
+        ("msg_other", "claude-other"),
+    ] {
+        let (_temp, roots) = fixture("claude-conflicting-raw-identity");
+        let previous = claude_fixture_row("2026-05-31T23:59:59Z", "req_shared", 5);
+        let mut direct = claude_fixture_row("2026-06-01T00:00:02Z", "req_shared", 9);
+        direct["message"]["id"] = json!(today_message);
+        direct["message"]["model"] = json!(today_model);
+        usage_lines(
+            &roots.claude.join("projects/example/a-today.jsonl"),
+            &[direct],
+        );
+        usage_lines(
+            &roots.claude.join("projects/example/z-yesterday.jsonl"),
+            &[previous],
+        );
+
+        let sources = ["claude-code".into()];
+        let today = collect_from(&roots, &sources, START, END);
+        assert!(!today.claude_history_partial);
+        assert_eq!(today.rows.len(), 1, "{today_message}, {today_model}");
+        let row = &today.rows[0];
+        assert_eq!(row.observed_at_ms, START + 2_000);
+        assert_eq!(row.input_tokens, Some(20));
+        assert_eq!(row.output_tokens, Some(9));
+        assert_eq!(row.model.as_deref(), Some(today_model));
+        assert_eq!(row.request_id, None);
+        assert_eq!(row.client_message_id, None);
+
+        let both = collect_from(&roots, &sources, START - 86_400_000, END);
+        assert!(!both.claude_history_partial);
+        assert_eq!(both.rows.len(), 2);
+        let previous = &both.rows[0];
+        assert_eq!(previous.observed_at_ms, START - 1_000);
+        assert_eq!(previous.input_tokens, Some(20));
+        assert_eq!(previous.output_tokens, Some(5));
+        assert_eq!(previous.model.as_deref(), Some("claude-fixture"));
+        assert_eq!(previous.request_id, None);
+        assert_eq!(previous.client_message_id, None);
+        assert_eq!(&both.rows[1], row);
+    }
+}
+
+#[test]
+fn claude_sparse_raw_replay_merges_with_its_consistent_explicit_identity() {
+    let (_temp, roots) = fixture("claude-sparse-raw-replay");
+    let prior = claude_fixture_row("2026-05-31T23:59:59Z", "req_native", 5);
+    let mut replay = claude_fixture_row("2026-06-01T00:00:02Z", "req_native", 9);
+    let message = replay["message"].as_object_mut().unwrap();
+    message.remove("id");
+    message.remove("model");
+    usage_lines(
+        &roots.claude.join("projects/example/thread.jsonl"),
+        &[replay, prior],
+    );
+
+    let sources = ["claude-code".into()];
+    assert!(collect_from(&roots, &sources, START, END).rows.is_empty());
+    let both = collect_from(&roots, &sources, START - 86_400_000, END);
+    assert!(!both.claude_history_partial);
+    assert_eq!(both.rows.len(), 1);
+    let row = &both.rows[0];
+    assert_eq!(row.observed_at_ms, START - 1_000);
+    assert_eq!(row.output_tokens, Some(9));
+    assert_eq!(row.model.as_deref(), Some("claude-fixture"));
+    assert_eq!(row.request_id.as_deref(), Some("req_native"));
+    assert_eq!(row.client_message_id.as_deref(), Some("msg_native"));
+}
+
+#[test]
+fn claude_fallback_is_merged_into_the_only_raw_request() {
+    let (_temp, roots) = fixture("claude-merge-fallback");
+    let mut alias = claude_fixture_row("2026-06-01T00:00:01Z", "req_native", 5);
+    alias.as_object_mut().unwrap().remove("requestId");
+    usage_lines(
+        &roots.claude.join("projects/example/thread.jsonl"),
+        &[
+            alias,
+            claude_fixture_row("2026-06-01T00:00:02Z", "req_native", 7),
+        ],
+    );
+    let result = collect_from(&roots, &["claude-code".into()], START, END);
+    assert!(!result.claude_history_partial);
+    assert_eq!(result.rows.len(), 1);
+    let row = &result.rows[0];
+    assert_eq!(row.request_id.as_deref(), Some("req_native"));
+    assert_eq!(row.client_message_id.as_deref(), Some("msg_native"));
+    assert_eq!(row.observed_at_ms, START + 1_000);
+    assert_eq!(row.output_tokens, Some(7));
+}
+
+#[test]
+fn claude_fallback_and_raw_snapshots_do_not_move_across_midnight() {
+    for native_is_earlier in [true, false] {
+        let (_temp, roots) = fixture("claude-fallback-midnight");
+        let mut earlier = claude_fixture_row("2026-05-31T23:59:59Z", "req_native", 5);
+        let mut later = claude_fixture_row("2026-06-01T00:00:02Z", "req_native", 7);
+        let alias = if native_is_earlier {
+            &mut later
+        } else {
+            &mut earlier
+        };
+        alias.as_object_mut().unwrap().remove("requestId");
+        // Scan the newer file first so an earlier unselected anchor must be
+        // found and applied by the history pass.
+        usage_lines(
+            &roots.claude.join("projects/example/a-today.jsonl"),
+            &[later],
+        );
+        usage_lines(
+            &roots.claude.join("projects/example/z-yesterday.jsonl"),
+            &[earlier],
+        );
+
+        let sources = ["claude-code".into()];
+        let today = collect_from(&roots, &sources, START, END);
+        assert!(!today.claude_history_partial);
+        assert!(today.rows.is_empty());
+        let both = collect_from(&roots, &sources, START - 86_400_000, END);
+        assert!(!both.claude_history_partial);
+        assert_eq!(both.rows.len(), 1);
+        let row = &both.rows[0];
+        assert_eq!(row.request_id.as_deref(), Some("req_native"));
+        assert_eq!(row.client_message_id.as_deref(), Some("msg_native"));
+        assert_eq!(row.observed_at_ms, START - 1_000);
+        assert_eq!(row.output_tokens, Some(7));
+    }
+}
+
+#[test]
+fn claude_does_not_attach_a_fallback_to_either_of_two_raw_requests() {
+    let (_temp, roots) = fixture("claude-ambiguous-fallback");
+    let mut alias = claude_fixture_row("2026-06-01T00:00:03Z", "req_unknown", 8);
+    alias.as_object_mut().unwrap().remove("requestId");
+    usage_lines(
+        &roots.claude.join("projects/example/thread.jsonl"),
+        &[
+            claude_fixture_row("2026-06-01T00:00:01Z", "req_one", 5),
+            claude_fixture_row("2026-06-01T00:00:02Z", "req_two", 7),
+            alias,
+        ],
+    );
+    let result = collect_from(&roots, &["claude-code".into()], START, END);
+    assert_eq!(result.rows.len(), 3);
+    for (row, (id, output)) in
+        result
+            .rows
+            .iter()
+            .zip([(Some("req_one"), 5), (Some("req_two"), 7), (None, 8)])
+    {
+        assert_eq!(row.request_id.as_deref(), id);
+        assert_eq!(row.output_tokens, Some(output));
+        assert_eq!(row.client_message_id, None);
+    }
+}
+
+#[test]
+fn claude_keeps_a_different_model_with_the_same_message_as_direct_usage() {
+    let (_temp, roots) = fixture("claude-fallback-model-collision");
+    let mut direct = claude_fixture_row("2026-06-01T00:00:02Z", "req_unused", 9);
+    direct.as_object_mut().unwrap().remove("requestId");
+    direct["message"]["model"] = json!("claude-direct");
+    usage_lines(
+        &roots.claude.join("projects/example/a-today.jsonl"),
+        &[direct],
+    );
+    usage_lines(
+        &roots.claude.join("projects/example/z-yesterday.jsonl"),
+        &[claude_fixture_row("2026-05-31T23:59:59Z", "req_native", 5)],
+    );
+
+    let sources = ["claude-code".into()];
+    let today = collect_from(&roots, &sources, START, END).rows;
+    assert_eq!(today.len(), 1);
+    assert_eq!(today[0].model.as_deref(), Some("claude-direct"));
+    assert_eq!(today[0].output_tokens, Some(9));
+    assert_eq!(today[0].request_id, None);
+    assert_eq!(today[0].client_message_id, None);
+    let both = collect_from(&roots, &sources, START - 86_400_000, END).rows;
+    assert_eq!(both.len(), 2);
+    assert_eq!(both[0].model.as_deref(), Some("claude-fixture"));
+    assert_eq!(both[0].output_tokens, Some(5));
+    assert_eq!(both[0].client_message_id.as_deref(), Some("msg_native"));
+    assert_eq!(both[1], today[0]);
+}
+
+#[test]
+fn claude_message_only_rows_for_different_models_survive_collection() {
+    let (_temp, roots) = fixture("claude-message-only-models");
+    let mut first = claude_fixture_row("2026-05-31T23:59:59Z", "req_unused", 5);
+    first.as_object_mut().unwrap().remove("requestId");
+    let mut second = claude_fixture_row("2026-06-01T00:00:02Z", "req_unused", 9);
+    second.as_object_mut().unwrap().remove("requestId");
+    second["message"]["model"] = json!("claude-direct");
+    usage_lines(
+        &roots.claude.join("projects/example/thread.jsonl"),
+        &[first, second],
+    );
+
+    let sources = ["claude-code".into()];
+    let both = collect_from(&roots, &sources, START - 86_400_000, END).rows;
+    assert_eq!(both.len(), 2);
+    assert_eq!(both[0].model.as_deref(), Some("claude-fixture"));
+    assert_eq!(both[0].output_tokens, Some(5));
+    assert_eq!(both[1].model.as_deref(), Some("claude-direct"));
+    assert_eq!(both[1].output_tokens, Some(9));
+    assert!(both
+        .iter()
+        .all(|row| row.request_id.is_none() && row.client_message_id.is_none()));
+    let today = collect_from(&roots, &sources, START, END).rows;
+    assert_eq!(today, [both[1].clone()]);
+}
+
+#[test]
+fn claude_does_not_infer_an_alias_model_from_the_other_request() {
+    for raw_model_is_missing in [true, false] {
+        let (_temp, roots) = fixture("claude-unknown-model-alias");
+        let mut raw = claude_fixture_row("2026-05-31T23:59:59Z", "req_native", 5);
+        let mut direct = claude_fixture_row("2026-06-01T00:00:02Z", "req_unused", 9);
+        direct.as_object_mut().unwrap().remove("requestId");
+        let without_model = if raw_model_is_missing {
+            &mut raw
+        } else {
+            &mut direct
+        };
+        without_model["message"]
+            .as_object_mut()
+            .unwrap()
+            .remove("model");
+        usage_lines(
+            &roots.claude.join("projects/example/thread.jsonl"),
+            &[raw, direct],
+        );
+
+        let sources = ["claude-code".into()];
+        let today = collect_from(&roots, &sources, START, END).rows;
+        assert_eq!(today.len(), 1);
+        assert_eq!(today[0].output_tokens, Some(9));
+        assert_eq!(today[0].client_message_id, None);
+        let both = collect_from(&roots, &sources, START - 86_400_000, END).rows;
+        assert_eq!(both.len(), 2);
+        assert_eq!(both[0].request_id.as_deref(), Some("req_native"));
+        assert_eq!(both[0].model.is_none(), raw_model_is_missing);
+        assert_eq!(both[0].output_tokens, Some(5));
+        assert_eq!(both[1], today[0]);
+    }
+}
+
+#[test]
+fn claude_identity_only_bridge_links_both_directions_across_midnight() {
+    for raw_is_earlier in [true, false] {
+        let (_temp, roots) = fixture("claude-identity-only-bridge");
+        let old = "2026-05-31T23:59:59Z";
+        let new = "2026-06-01T00:00:02Z";
+        let (raw_time, message_time) = if raw_is_earlier {
+            (old, new)
+        } else {
+            (new, old)
+        };
+        let mut raw = claude_fixture_row(raw_time, "req_native", 5);
+        raw["message"].as_object_mut().unwrap().remove("id");
+        let mut message = claude_fixture_row(message_time, "req_unused", 7);
+        message.as_object_mut().unwrap().remove("requestId");
+        // The bridge is older than both usage records and carries no counters.
+        let mut bridge = claude_fixture_row("2026-05-31T23:59:55Z", "req_native", 10);
+        bridge["message"].as_object_mut().unwrap().remove("usage");
+        usage_lines(&roots.claude.join("projects/example/a-raw.jsonl"), &[raw]);
+        usage_lines(
+            &roots.claude.join("projects/example/b-message.jsonl"),
+            &[message],
+        );
+        usage_lines(
+            &roots.claude.join("projects/example/z-bridge.jsonl"),
+            &[bridge],
+        );
+
+        let sources = ["claude-code".into()];
+        let today = collect_from(&roots, &sources, START, END);
+        assert!(!today.claude_history_partial);
+        assert!(today.rows.is_empty());
+        let both = collect_from(&roots, &sources, START - 86_400_000, END);
+        assert!(!both.claude_history_partial);
+        assert_eq!(both.rows.len(), 1);
+        let row = &both.rows[0];
+        assert_eq!(row.request_id.as_deref(), Some("req_native"));
+        assert_eq!(row.client_message_id.as_deref(), Some("msg_native"));
+        assert_eq!(row.observed_at_ms, START - 1_000);
+        assert_eq!(row.output_tokens, Some(7));
+    }
+}
+
+#[test]
+fn claude_history_does_not_spend_the_current_query_row_cap() {
+    let (_temp, roots) = fixture("claude-history-cap");
+    let old = "2026-05-31T23:59:59Z";
+    let current = "2026-06-01T00:00:01Z";
+    let mut lines = vec![claude_fixture_row(old, "req_old_anchor", 1)];
+    for number in 0..8 {
+        lines.push(claude_fixture_row(old, &format!("req_old_{number}"), 3));
+    }
+    lines.push(claude_fixture_row(current, "req_today", 4));
+    lines.push(claude_fixture_row(current, "req_old_anchor", 8));
+    usage_lines(&roots.claude.join("projects/example/thread.jsonl"), &lines);
+
+    let (history, selection) = claude_fixture_intervals();
+    let result = jsonl::claude_bounded(
+        &roots.claude,
+        history,
+        selection,
+        jsonl::ClaudeScanLimits {
+            rows: 1,
+            ..Default::default()
+        },
+    );
+    assert!(!result.partial);
+    assert_eq!(result.rows.len(), 1);
+    assert_eq!(result.rows[0].request_id.as_deref(), Some("req_today"));
+    assert_eq!(result.rows[0].output_tokens, Some(4));
+}
+
+#[test]
+fn claude_cap_keeps_newest_complete_rows_and_reports_omissions() {
+    let (_temp, roots) = fixture("claude-limited");
+    let path = roots.claude.join("projects/example/z-thread.jsonl");
+    let newer = claude_fixture_row("2026-06-01T00:00:02Z", "req_newest", 4);
+    let older = claude_fixture_row("2026-06-01T00:00:01Z", "req_older", 2);
+    usage_lines(&path, &[older, newer.clone()]);
+    let (history, selection) = claude_fixture_intervals();
+
+    for limits in [
+        jsonl::ClaudeScanLimits {
+            rows: 1,
+            ..Default::default()
+        },
+        jsonl::ClaudeScanLimits {
+            file_bytes: newer.to_string().len() as u64 + 11,
+            ..Default::default()
+        },
+        jsonl::ClaudeScanLimits {
+            total_bytes: newer.to_string().len() as u64 + 11,
+            ..Default::default()
+        },
+    ] {
+        let result = jsonl::claude_bounded(&roots.claude, history, selection, limits);
+        assert!(result.partial);
+        assert_eq!(result.rows.len(), 1);
+        assert_eq!(result.rows[0].request_id.as_deref(), Some("req_newest"));
+    }
+
+    usage_lines(
+        &roots.claude.join("projects/example/a-thread.jsonl"),
+        &[claude_fixture_row(
+            "2026-06-01T00:00:01Z",
+            "req_older_file",
+            2,
+        )],
+    );
+    fs::File::open(path)
+        .unwrap()
+        .set_modified(UNIX_EPOCH + std::time::Duration::from_millis(START + 2_000))
+        .unwrap();
+    let result = jsonl::claude_bounded(
+        &roots.claude,
+        history,
+        selection,
+        jsonl::ClaudeScanLimits {
+            files: 1,
+            ..Default::default()
+        },
+    );
+    assert!(result.partial);
+    assert_eq!(result.rows.len(), 2);
+    assert!(result
+        .rows
+        .iter()
+        .all(|row| row.request_id.as_deref() != Some("req_older_file")));
+}
+
+#[test]
 fn grok_keeps_each_model_in_native_turns_and_does_not_guess_an_unknown_model() {
     let (_temp, roots) = fixture("grok");
     let path = roots
@@ -433,6 +896,10 @@ fn antigravity_reads_sqlite_model_and_counts_one_call_per_step() {
     connection
         .execute("INSERT INTO steps VALUES (1, ?1, x'1c')", [&step])
         .unwrap();
+    connection
+        .execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")
+        .unwrap();
+    drop(connection);
     fs::File::open(&db)
         .unwrap()
         .set_modified(UNIX_EPOCH + std::time::Duration::from_millis(START + 1_000))

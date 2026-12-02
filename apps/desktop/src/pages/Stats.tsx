@@ -58,6 +58,8 @@ const EMPTY_AGG: AggView = {
   unpriced_requests: 0,
 };
 
+type ModelInteraction = { model: string; kind: "pointer" | "focus" };
+
 function compact(value: number, locale: string, digits = 1): string {
   return new Intl.NumberFormat(locale, {
     notation: "compact",
@@ -274,27 +276,33 @@ export default function Stats({ onBack, embedded = false, onOpenManagement, prov
   const [sourceError, setSourceError] = useState("");
   const [refreshInterval, setRefreshInterval] = useState(0);
   const [filtersOpen, setFiltersOpen] = useState(false);
-  const [data, setData] = useState<StatsView | null>(null);
+  const [lastData, setData] = useState<StatsView | null>(null);
   const [trend, setTrend] = useState<StatsView | null>(null);
+  const [trendAsOfMs, setTrendAsOfMs] = useState(Date.now);
   const [upstreams, setUpstreams] = useState<string[]>([]);
   const [models, setModels] = useState<string[]>([]);
   const [modelAgents, setModelAgents] = useState<Record<string, string[]>>({});
   const [agentTrend, setAgentTrend] = useState<[number, string, number][]>([]);
   const [modelTrend, setModelTrend] = useState<[number, string, number][]>([]);
-  const [hoveredModel, setHoveredModel] = useState<string | null>(null);
-  const [focusedModel, setFocusedModel] = useState<string | null>(null);
+  const [modelInteraction, setModelInteraction] = useState<ModelInteraction | null>(null);
   const [loadedDashboardKey, setLoadedDashboardKey] = useState("");
+  const [sourceRevision, setSourceRevision] = useState(0);
   const modelShareId = useId();
   const [codexHistoryPartial, setCodexHistoryPartial] = useState(false);
-  const [err, setErr] = useState("");
-  const [loading, setLoading] = useState(true);
+  const [claudeHistoryPartial, setClaudeHistoryPartial] = useState(false);
+  const [antigravityHistoryPartial, setAntigravityHistoryPartial] = useState(false);
+  const [claudeLegacyCorrelationPartial, setClaudeLegacyCorrelationPartial] = useState(false);
+  const [failure, setFailure] = useState<{ key: string; message: string } | null>(null);
   const [refreshing, setRefreshing] = useState(false);
+  const refreshButton = useRef<HTMLButtonElement>(null);
+  const retryButton = useRef<HTMLButtonElement>(null);
   const requestGeneration = useRef(0);
   const dashboardInFlight = useRef(false);
   const dashboardQueued = useRef(false);
   const activeDashboardKey = useRef("");
+  const currentDashboardKey = useRef("");
   const dashboardMounted = useRef(true);
-  const latestDashboardLoader = useRef<(background?: boolean) => Promise<void>>(async () => undefined);
+  const latestDashboardLoader = useRef<() => Promise<void>>(async () => undefined);
 
   const handleGroupKeyDown = (event: KeyboardEvent<HTMLButtonElement>, index: number) => {
     let nextIndex: number | null = null;
@@ -344,8 +352,9 @@ export default function Stats({ onBack, embedded = false, onOpenManagement, prov
     return () => { cancelled = true; };
   }, [embedded, showError]);
 
-  const requestKey = JSON.stringify([since, activeGroup, agentFilter, upstreamFilter, modelFilter, source]);
-  const loadDashboard = useCallback(async (background = false) => {
+  const requestKey = JSON.stringify([since, activeGroup, agentFilter, upstreamFilter, modelFilter, source, sourceRevision]);
+  currentDashboardKey.current = requestKey;
+  const loadDashboard = useCallback(async () => {
     if (dashboardInFlight.current) {
       dashboardQueued.current = true;
       if (requestKey !== activeDashboardKey.current) requestGeneration.current += 1;
@@ -354,9 +363,15 @@ export default function Stats({ onBack, embedded = false, onOpenManagement, prov
     const generation = ++requestGeneration.current;
     dashboardInFlight.current = true;
     activeDashboardKey.current = requestKey;
-    if (background || data) setRefreshing(true);
-    else setLoading(true);
-    setErr("");
+    setRefreshing(true);
+    const requestStartedAt = Date.now();
+    const finishReport = (asOfMs: number) => {
+      if (document.activeElement === retryButton.current) refreshButton.current?.focus();
+      setTrendAsOfMs(Number.isFinite(new Date(asOfMs).getTime()) ? asOfMs : requestStartedAt);
+      setFailure(null);
+    };
+    const isCurrent = () => dashboardMounted.current
+      && generation === requestGeneration.current && currentDashboardKey.current === requestKey;
     const trendBy = since === "24h" || since === "today" ? "hour" : "day";
     try {
       if (embedded) {
@@ -364,7 +379,8 @@ export default function Stats({ onBack, embedded = false, onOpenManagement, prov
           since, group_by: activeGroup, source, agent_id: agentFilter || null,
           upstream: upstreamFilter || null, model: modelFilter || null,
         });
-        if (!dashboardMounted.current || generation !== requestGeneration.current) return;
+        if (!isCurrent()) return;
+        finishReport(next.report_as_of_ms ?? requestStartedAt);
         setData(next.usage);
         setTrend(next.trend);
         setUpstreams(next.upstreams);
@@ -374,6 +390,9 @@ export default function Stats({ onBack, embedded = false, onOpenManagement, prov
         setModelTrend(next.trend_models ?? []);
         setLoadedDashboardKey(requestKey);
         setCodexHistoryPartial(next.codex_history_partial === true);
+        setClaudeHistoryPartial(next.claude_history_partial === true);
+        setAntigravityHistoryPartial(next.antigravity_history_partial === true);
+        setClaudeLegacyCorrelationPartial(next.claude_legacy_correlation_partial === true);
         if (upstreamFilter && !next.upstreams.includes(upstreamFilter)) {
           setUpstreamFilter("");
           setModelFilter("");
@@ -395,13 +414,15 @@ export default function Stats({ onBack, embedded = false, onOpenManagement, prov
       const [nextData, nextTrend, upstreamData, modelData] = settled.map(
         (result) => (result as PromiseFulfilledResult<StatsView>).value,
       );
-      if (!dashboardMounted.current || generation !== requestGeneration.current) return;
+      if (!isCurrent()) return;
+      finishReport(requestStartedAt);
       const nextUpstreams = upstreamData.groups.map(([name]) => name).filter((name) => name !== "(unrouted)");
       const nextModels = modelData.groups.map(([name]) => name).filter((name) => name !== "(unrouted)");
       setData(nextData);
       setTrend(nextTrend);
       setUpstreams(nextUpstreams);
       setModels(nextModels);
+      setLoadedDashboardKey(requestKey);
       if (upstreamFilter && !nextUpstreams.includes(upstreamFilter)) {
         setUpstreamFilter("");
         setModelFilter("");
@@ -409,42 +430,34 @@ export default function Stats({ onBack, embedded = false, onOpenManagement, prov
         setModelFilter("");
       }
     } catch (error) {
-      if (dashboardMounted.current && generation === requestGeneration.current) {
-        const message = humanizeAppError(error);
-        if (background || data) showError(message, "usage-dashboard-refresh");
-        else setErr(message);
-      }
+      if (isCurrent()) setFailure({ key: requestKey, message: humanizeAppError(error) });
     } finally {
-      if (dashboardMounted.current && generation === requestGeneration.current) {
-        setLoading(false);
-        setRefreshing(false);
-      }
+      if (isCurrent()) setRefreshing(false);
       dashboardInFlight.current = false;
       if (dashboardMounted.current && dashboardQueued.current) {
         dashboardQueued.current = false;
         queueMicrotask(() => {
-          if (dashboardMounted.current) void latestDashboardLoader.current(true);
+          if (dashboardMounted.current) void latestDashboardLoader.current();
         });
       }
     }
-  }, [activeGroup, agentFilter, data, embedded, modelFilter, requestKey, showError, since, source, upstreamFilter]);
+  }, [activeGroup, agentFilter, embedded, modelFilter, requestKey, since, source, upstreamFilter]);
   latestDashboardLoader.current = loadDashboard;
 
   useEffect(() => {
-    setHoveredModel(null);
-    setFocusedModel(null);
+    setModelInteraction(null);
     void loadDashboard();
-    // `data` only decides whether to show initial or background loading and
-    // must not turn a successful response into a fetch loop.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [activeGroup, agentFilter, modelFilter, since, source, upstreamFilter]);
+  }, [loadDashboard]);
 
   useEffect(() => {
     if (!refreshInterval) return undefined;
-    const timer = window.setInterval(() => void loadDashboard(true), refreshInterval);
+    const timer = window.setInterval(() => void loadDashboard(), refreshInterval);
     return () => window.clearInterval(timer);
   }, [loadDashboard, refreshInterval]);
 
+  const data = loadedDashboardKey === requestKey ? lastData : null;
+  const err = failure?.key === requestKey ? failure.message : "";
+  const loading = !data && !err;
   const aggregate = data?.total ?? EMPTY_AGG;
   const tokenTotal = tokenMetric(aggregate, "total");
   const totalTokens = tokenTotal.value;
@@ -473,13 +486,19 @@ export default function Stats({ onBack, embedded = false, onOpenManagement, prov
     : data?.groups ?? [], [compactModelRanking, data]);
   const modelTones = useMemo(() => new Map(detailGroups.map(([name], index) => [name, index % 6])), [detailGroups]);
   const hasModelRanking = compactModelRanking && data?.by === "model";
-  const modelRankingReady = hasModelRanking && loadedDashboardKey === requestKey;
-  const highlightedModel = modelRankingReady ? hoveredModel ?? focusedModel : null;
+  const highlightedModel = hasModelRanking ? modelInteraction?.model ?? null : null;
   const byModelTrend = hasModelRanking && modelTrend.length > 0;
   const byAgentTrend = !byModelTrend && embedded && since !== "all" && agentTrend.length > 0;
   const stackedTrend = byModelTrend || byAgentTrend;
   const shareLabel = copy("Recorded Token share", "已记录 Token 占比", "已記錄 Token 占比", "記録されたトークンの割合");
   const shareFormat = useMemo(() => new Intl.NumberFormat(language, { style: "percent", maximumFractionDigits: 1 }), [language]);
+
+  const highlight = (model: string, kind: ModelInteraction["kind"]) => {
+    setModelInteraction((current) => current?.model === model && current.kind === kind ? current : { model, kind });
+  };
+  const clearHighlight = (model: string, kind: ModelInteraction["kind"]) => {
+    setModelInteraction((current) => current?.model === model && current.kind === kind ? null : current);
+  };
 
   async function updateSource(agentId: NativeUsageAgent, enabled: boolean) {
     setSavingSource(true);
@@ -490,7 +509,7 @@ export default function Stats({ onBack, embedded = false, onOpenManagement, prov
       if (!enabled && agentFilter === agentId && !agents.some((agent) => agent.agent_id === agentId)) {
         setAgentFilter("");
       }
-      await latestDashboardLoader.current(true);
+      setSourceRevision((revision) => revision + 1);
     } catch (error) {
       setSourceError(humanizeAppError(error));
     } finally {
@@ -517,6 +536,7 @@ export default function Stats({ onBack, embedded = false, onOpenManagement, prov
         groups={trend?.groups ?? []}
         points={byModelTrend ? modelTrend : agentTrend}
         range={since as UsageTrendRange}
+        nowMs={trendAsOfMs}
         displayName={byModelTrend ? (name) => groupDisplayName(name, "model", copy) : displayName}
         modelView={byModelTrend ? { tones: modelTones, highlight: highlightedModel } : undefined}
       /> : <>
@@ -527,7 +547,7 @@ export default function Stats({ onBack, embedded = false, onOpenManagement, prov
         <span><i className="tone-cache-read" />{copy("Cache hit", "缓存命中", "快取命中", "キャッシュヒット")}</span>
         <span><i className="tone-cost" />{copy("Cost", "成本", "成本", "コスト")}</span>
         </div>
-        <UsageTrendChart groups={trend?.groups ?? []} range={since as UsageTrendRange} />
+        <UsageTrendChart groups={trend?.groups ?? []} range={since as UsageTrendRange} nowMs={trendAsOfMs} />
       </>}
     </section>
   );
@@ -609,13 +629,14 @@ export default function Stats({ onBack, embedded = false, onOpenManagement, prov
             {hasFilters && <em aria-hidden="true">{[agentFilter, upstreamFilter, modelFilter].filter(Boolean).length}</em>}
           </button>
           <button
+            ref={refreshButton}
             className={`usage-refresh-button usage-refresh-button-visible ${refreshing ? "busy" : ""}`}
             type="button"
             aria-label={copy("Refresh usage", "刷新用量", "重新整理用量", "使用状況を更新")}
             aria-busy={refreshing}
             title={copy("Refresh current usage data", "刷新当前用量数据", "重新整理目前用量資料", "現在の使用状況データを更新")}
-            disabled={loading || refreshing}
-            onClick={() => void loadDashboard(true)}
+            aria-disabled={loading || refreshing}
+            onClick={() => { if (!loading && !refreshing) void loadDashboard(); }}
           >
             <RefreshCw aria-hidden="true" />
             <span>{refreshing
@@ -700,13 +721,51 @@ export default function Stats({ onBack, embedded = false, onOpenManagement, prov
         </div>}
       </div>}
 
-      {err && <div className="banner err usage-error">{err}</div>}
-      {codexHistoryPartial && source !== "gateway" && (
+      {err && (
+        <div className="banner err usage-error">
+          <span role="alert">{err}</span>
+          <Button ref={retryButton} type="button" size="sm" variant="outline"
+            aria-disabled={refreshing} aria-busy={refreshing}
+            onClick={() => { if (!refreshing) void loadDashboard(); }}>
+            {copy("Retry", "重试", "重試", "再試行")}
+          </Button>
+        </div>
+      )}
+      {data && codexHistoryPartial && source !== "gateway" && (
         <div className="banner warn" role="status">{copy(
           "Some Codex logs could not be read. Displayed usage and cost may be low.",
           "Codex 本地日志未读完，当前用量和费用可能偏低。",
           "Codex 本機日誌未讀完，目前用量和費用可能偏低。",
           "一部の Codex ログを読み込めなかったため、使用量と費用が少なく表示される場合があります。",
+        )}</div>
+      )}
+      {data && claudeHistoryPartial && source !== "gateway" && (
+        <div className="banner warn" role="status">{copy(
+          "Some local Claude Code logs were not read. Usage and cost may be incomplete.",
+          "部分 Claude Code 本地日志未读完，当前用量和费用可能偏低。",
+          "部分 Claude Code 本機日誌未讀完，目前用量和費用可能偏低。",
+          "一部の Claude Code ログを読み込めなかったため、使用量と費用が少なく表示される場合があります。",
+        )}</div>
+      )}
+      {data && antigravityHistoryPartial && source !== "gateway" && (
+        <div className="banner warn" role="status">{copy(
+          "Some Antigravity data could not be read safely. Usage may be incomplete.",
+          "部分 Antigravity 数据暂时无法安全读取，当前用量可能偏低。",
+          "部分 Antigravity 資料暫時無法安全讀取，目前用量可能偏低。",
+          "一部の Antigravity データを安全に読み込めなかったため、使用量が少なく表示される場合があります。",
+        )}</div>
+      )}
+      {data && claudeLegacyCorrelationPartial && source !== "gateway" && (
+        <div className="banner warn" role="status">{source === "combined" ? copy(
+          "Some Claude Code requests could not be matched to gateway records. Combined usage may count them twice.",
+          "部分 Claude Code 请求无法与网关记录对应，合并用量可能会重复计算这些请求。",
+          "部分 Claude Code 請求無法與閘道記錄對應，合併用量可能會重複計算這些請求。",
+          "一部の Claude Code リクエストをゲートウェイの記録と照合できませんでした。合計使用量に重複して含まれる場合があります。",
+        ) : copy(
+          "Some Claude Code records could not be matched to gateway records. Local usage may include gateway requests.",
+          "部分 Claude Code 记录无法与网关记录对应，本机直连可能包含经过网关的请求。",
+          "部分 Claude Code 記錄無法與閘道記錄對應，本機直連可能包含經過閘道的請求。",
+          "一部の Claude Code の記録を照合できませんでした。ローカル使用量にゲートウェイ経由のリクエストが含まれる場合があります。",
         )}</div>
       )}
 
@@ -727,7 +786,7 @@ export default function Stats({ onBack, embedded = false, onOpenManagement, prov
             "在“设置 · 本地指标”中开启记录，启动代理并完成一次模型请求后，这里会生成统计。", "在「設定 · 本地指標」中啟用記錄，啟動代理並完成一次模型請求後，這裡會生成統計。", "「設定 · ローカルメトリクス」で記録を有効にし、プロキシを起動してモデルリクエストを1回実行すると、ここに統計が生成されます。"
           )}</p>}
         </div>
-      ) : (
+      ) : data && (
         <>
           {!embedded && trendSection}
 
@@ -796,7 +855,10 @@ export default function Stats({ onBack, embedded = false, onOpenManagement, prov
           </section>
 
           {embedded && trendSection}
+        </>
+      )}
 
+      {lastData && !lastData.empty && (
           <section className="usage-detail-panel">
             <header>
               <div>
@@ -819,7 +881,7 @@ export default function Stats({ onBack, embedded = false, onOpenManagement, prov
                 ))}
               </div>
             </header>
-            <div className="usage-table-wrap">
+            {data && !data.empty && <div className="usage-table-wrap">
               <table className={`usage-table${compactModelRanking ? " usage-model-ranking" : ""}`}>
                 <thead><tr>
                   <th>{groupLabel}</th>
@@ -833,19 +895,20 @@ export default function Stats({ onBack, embedded = false, onOpenManagement, prov
                 </tr></thead>
                 <tbody>
                   {detailGroups.map(([name, item], index) => {
-                    const modelTokens = modelRankingReady ? tokenMetric(item, "total").value : null;
+                    const modelTokens = hasModelRanking ? tokenMetric(item, "total").value : null;
                     const share = modelTokens != null && totalTokens != null && totalTokens > 0
                       ? shareFormat.format(modelTokens / totalTokens) : null;
                     const shareId = share == null ? undefined : `${modelShareId}-${index}`;
                     return (
                       <tr key={name}
                         data-highlighted={highlightedModel === name ? "true" : undefined}
-                        tabIndex={modelRankingReady ? 0 : undefined}
+                        tabIndex={hasModelRanking ? 0 : undefined}
                         aria-describedby={shareId}
-                        onMouseEnter={modelRankingReady ? () => setHoveredModel(name) : undefined}
-                        onMouseLeave={modelRankingReady ? () => setHoveredModel(null) : undefined}
-                        onFocus={modelRankingReady ? () => setFocusedModel(name) : undefined}
-                        onBlur={modelRankingReady ? () => setFocusedModel(null) : undefined}>
+                        onMouseEnter={hasModelRanking ? () => highlight(name, "pointer") : undefined}
+                        onMouseMove={hasModelRanking ? () => highlight(name, "pointer") : undefined}
+                        onMouseLeave={hasModelRanking ? () => clearHighlight(name, "pointer") : undefined}
+                        onFocus={hasModelRanking ? () => highlight(name, "focus") : undefined}
+                        onBlur={hasModelRanking ? () => clearHighlight(name, "focus") : undefined}>
                         <td><span className="usage-row-mark" data-tone={byModelTrend ? modelTones.get(name) : undefined} />{activeGroup === "agent"
                           ? displayName(groupDisplayName(name, activeGroup, copy))
                           : activeGroup === "upstream" && name !== "(local-session)" ? upstreamDisplayName(name, providers) : groupDisplayName(name, activeGroup, copy)}</td>
@@ -871,16 +934,14 @@ export default function Stats({ onBack, embedded = false, onOpenManagement, prov
                   })}
                 </tbody>
               </table>
-              {(data?.groups.length ?? 0) === 0 && (
+              {data.groups.length === 0 && (
                 <div className="usage-table-empty">{copy(
                   "No groups to display for this view.",
                   "当前视角没有可显示的分组。", "當前視角沒有可顯示的分組。", "現在のビューには表示可能なグループがありません。"
                 )}</div>
               )}
-            </div>
+            </div>}
           </section>
-
-        </>
       )}
 
       {selectedBudgets.length > 0 && (

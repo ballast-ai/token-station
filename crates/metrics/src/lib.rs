@@ -667,6 +667,9 @@ pub struct RequestRecord {
     /// record written twice (a rebuild of a derived table) collapses to one row
     /// rather than double-counting.
     pub request_id: String,
+    /// Private `SQLite` correlation metadata. Never serialized in file logs or receipts.
+    #[serde(skip)]
+    pub claude_message_digest: Option<String>,
     /// The known Agent namespace (`codex`, `claude-code`, ...). The
     /// backward-compatible unnamespaced route leaves this absent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -754,6 +757,7 @@ impl RequestRecord {
     pub fn begin(started_at_ms: u64, protocol: impl Into<String>) -> Self {
         Self {
             request_id: String::new(),
+            claude_message_digest: None,
             agent_id: None,
             running_revision: None,
             request_method: None,

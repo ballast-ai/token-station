@@ -265,6 +265,7 @@ pub(crate) struct UsageDashboardRequest {
 pub(crate) struct UsageDashboardView {
     usage: StatsView,
     trend: StatsView,
+    report_as_of_ms: u64,
     upstreams: Vec<String>,
     models: Vec<String>,
     model_agents: BTreeMap<String, Vec<String>>,
@@ -273,6 +274,12 @@ pub(crate) struct UsageDashboardView {
     trend_models: Vec<(u64, String, u64)>,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     codex_history_partial: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    claude_history_partial: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    antigravity_history_partial: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    claude_legacy_correlation_partial: bool,
 }
 
 #[tauri::command]
@@ -287,11 +294,8 @@ pub(crate) async fn get_usage_dashboard(
             let secrets = secrets::SecretStore::from_egress_config(&egress, &data_dir);
             (egress, secrets)
         });
-        (
-            data_dir,
-            draft_price_table(&inner).unwrap_or_default(),
-            egress,
-        )
+        let pricing = draft_price_table(&inner).unwrap_or_default();
+        (data_dir, pricing, egress)
     };
     tauri::async_runtime::spawn_blocking(move || {
         usage_dashboard(
@@ -329,16 +333,27 @@ fn usage_dashboard(
         local_usage::LocalUsageReport::default()
     } else {
         let enabled = local_usage_preferences(data_dir).unwrap_or_default();
-        let scan_cutoff = cutoff_ms
-            .unwrap_or(0)
-            .max(stats::cutoff_from_since("calendar-30d", now_ms)?.unwrap_or(0));
-        local_usage::collect_enabled(&enabled, scan_cutoff, until_ms)
+        let history_cutoff = stats::cutoff_from_since("calendar-30d", now_ms)?.unwrap_or(0);
+        let scan_cutoff = cutoff_ms.unwrap_or(0).max(history_cutoff);
+        local_usage::collect_enabled(&enabled, scan_cutoff, history_cutoff, until_ms)
     };
     let codex_history_partial = local_report.codex_history_partial
         && request
             .agent_id
             .as_deref()
             .is_none_or(|agent| agent == "codex")
+        && request.upstream.is_none();
+    let claude_history_partial = local_report.claude_history_partial
+        && request
+            .agent_id
+            .as_deref()
+            .is_none_or(|agent| agent == "claude-code")
+        && request.upstream.is_none();
+    let antigravity_history_partial = local_report.antigravity_history_partial
+        && request
+            .agent_id
+            .as_deref()
+            .is_none_or(|agent| agent == "antigravity")
         && request.upstream.is_none();
     let local: Vec<_> = local_report
         .rows
@@ -348,6 +363,7 @@ fn usage_dashboard(
             model: row.model,
             observed_at_ms: row.observed_at_ms,
             request_id: row.request_id,
+            client_message_id: row.client_message_id,
             via_gateway: row.via_gateway,
             input_tokens: row.input_tokens,
             output_tokens: row.output_tokens,
@@ -387,6 +403,7 @@ fn usage_dashboard(
         local,
     )?;
     Ok(UsageDashboardView {
+        report_as_of_ms: now_ms,
         usage: stats_view(
             &report.usage,
             Some(group_by.label().into()),
@@ -403,6 +420,9 @@ fn usage_dashboard(
         trend_agents: report.trend_agents,
         trend_models: report.trend_models,
         codex_history_partial,
+        claude_history_partial,
+        antigravity_history_partial,
+        claude_legacy_correlation_partial: report.claude_legacy_correlation_partial,
     })
 }
 

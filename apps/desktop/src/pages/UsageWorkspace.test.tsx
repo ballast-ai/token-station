@@ -26,6 +26,16 @@ const plan = (overrides: Partial<PlanQuotaAccount>): PlanQuotaAccount => ({
   ...overrides,
 });
 
+function dashboard(model: string) {
+  const groups: [string, typeof aggregate][] = [[model, aggregate]];
+  return {
+    usage: { by: "model", total: aggregate, groups, empty: false },
+    trend: { by: "day", total: aggregate, groups: [], empty: false },
+    upstreams: [],
+    models: [model],
+  };
+}
+
 it("places model usage above plan rows and hides only the unavailable Antigravity quota", async () => {
   const grouped = {
     by: "model", total: aggregate,
@@ -171,6 +181,174 @@ it("shows a model's recorded Token share and highlights its trend on hover and k
   expect(secondShare).toHaveAttribute("aria-hidden", "true");
   expect(secondSegment).not.toHaveAttribute("data-highlighted");
   expect(getUsageDashboard).toHaveBeenCalledTimes(dashboardCalls);
+
+  fireEvent.mouseEnter(firstRow);
+  act(() => firstRow.focus());
+  await userEvent.tab();
+  expect(secondSegment).toHaveAttribute("data-highlighted", "true");
+  fireEvent.mouseLeave(firstRow);
+  expect(secondSegment).toHaveAttribute("data-highlighted", "true");
+  fireEvent.mouseEnter(firstRow);
+  expect(firstSegment).toHaveAttribute("data-highlighted", "true");
+  fireEvent.blur(secondRow);
+  expect(firstSegment).toHaveAttribute("data-highlighted", "true");
+  fireEvent.mouseLeave(firstRow);
+  expect(firstSegment).not.toHaveAttribute("data-highlighted");
+  expect(getUsageDashboard).toHaveBeenCalledTimes(dashboardCalls);
+});
+
+it("hides the old report after a failed source change and retries the current filters", async () => {
+  let completeRetry!: (result: ReturnType<typeof dashboard>) => void;
+  const retryResult = new Promise<ReturnType<typeof dashboard>>((resolve) => { completeRetry = resolve; });
+  vi.mocked(getUsageDashboard).mockReset()
+    .mockResolvedValueOnce({
+      ...dashboard("combined-model"),
+      claude_legacy_correlation_partial: true,
+      claude_history_partial: true,
+      antigravity_history_partial: true,
+    })
+    .mockRejectedValueOnce(new Error("Fixture report failure"))
+    .mockReturnValueOnce(retryResult);
+  vi.mocked(getLocalUsageSources).mockResolvedValue([]);
+  vi.mocked(getPlanQuotas).mockResolvedValue({ accounts: [], grok_plan_linked: false });
+  vi.mocked(getAgentBudgets).mockResolvedValue([]);
+  vi.mocked(listAgentRegistry).mockResolvedValue([]);
+  render(<UsageWorkspace onOpenManagement={vi.fn()} />);
+  await screen.findByText("combined-model");
+  expect(screen.getByText(/部分 Claude Code 请求无法与网关记录对应/)).toBeVisible();
+  expect(screen.getByText(/部分 Claude Code 本地日志未读完/)).toBeVisible();
+  expect(screen.getByText(/部分 Antigravity 数据暂时无法安全读取/)).toBeVisible();
+
+  const source = await screen.findByRole("combobox", { name: "用量来源" });
+  fireEvent.click(source);
+  fireEvent.click(screen.getByRole("option", { name: "TS 网关" }));
+  expect(screen.queryByText("combined-model")).not.toBeInTheDocument();
+  expect(screen.queryByText(/部分 Claude Code 请求无法与网关记录对应/)).not.toBeInTheDocument();
+  expect(screen.queryByText(/部分 Claude Code 本地日志未读完/)).not.toBeInTheDocument();
+  expect(screen.queryByText(/部分 Antigravity 数据暂时无法安全读取/)).not.toBeInTheDocument();
+  expect(await screen.findByRole("alert")).toHaveTextContent("Fixture report failure");
+  expect(source).toHaveFocus();
+
+  const retry = screen.getByRole("button", { name: "重试" });
+  act(() => retry.focus());
+  await userEvent.keyboard("{Enter}");
+  expect(retry).toHaveFocus();
+  expect(retry).toHaveAttribute("aria-busy", "true");
+  act(() => completeRetry(dashboard("gateway-model")));
+  expect(await screen.findByText("gateway-model")).toBeVisible();
+  expect(screen.getByRole("button", { name: "刷新用量" })).toHaveFocus();
+  expect(getUsageDashboard).toHaveBeenLastCalledWith(expect.objectContaining({ since: "today", source: "gateway" }));
+});
+
+it("keeps the trend anchored to the returned report when Today finishes after midnight", async () => {
+  const yesterday = new Date();
+  yesterday.setDate(yesterday.getDate() - 1);
+  yesterday.setHours(23, 59, 0, 0);
+  const bucket = new Date(yesterday).setMinutes(0);
+  const payload = dashboard("midnight-model");
+  vi.mocked(getUsageDashboard).mockResolvedValue({
+    ...payload,
+    report_as_of_ms: yesterday.getTime(),
+    trend_models: [[bucket, "midnight-model", 15]],
+  });
+  vi.mocked(getLocalUsageSources).mockResolvedValue([]);
+  vi.mocked(getPlanQuotas).mockResolvedValue({ accounts: [], grok_plan_linked: false });
+  vi.mocked(getAgentBudgets).mockResolvedValue([]);
+  vi.mocked(listAgentRegistry).mockResolvedValue([]);
+  render(<UsageWorkspace onOpenManagement={vi.fn()} />);
+  const chart = await screen.findByRole("group", { name: "按模型查看 Token 趋势" });
+  expect(within(chart).getByRole("button", { name: /23:00 · 15 Token/ })).toBeVisible();
+});
+
+it("retains keyboard focus on plan refresh while a read is pending", async () => {
+  type Report = Awaited<ReturnType<typeof getPlanQuotas>>;
+  let complete!: (value: Report) => void;
+  const pending = new Promise<Report>((resolve) => { complete = resolve; });
+  const emptyReport = { accounts: [], grok_plan_linked: false };
+  vi.mocked(getPlanQuotas).mockReset().mockResolvedValueOnce(emptyReport).mockReturnValueOnce(pending);
+  vi.mocked(getUsageDashboard).mockResolvedValue(dashboard("fixture-model"));
+  vi.mocked(getLocalUsageSources).mockResolvedValue([]);
+  vi.mocked(getAgentBudgets).mockResolvedValue([]);
+  vi.mocked(listAgentRegistry).mockResolvedValue([]);
+  render(<UsageWorkspace onOpenManagement={vi.fn()} />);
+  const refresh = screen.getByRole("button", { name: "刷新额度" });
+  await waitFor(() => expect(refresh).toHaveAttribute("aria-busy", "false"));
+  act(() => refresh.focus());
+  await userEvent.keyboard("{Enter}{Enter}");
+  expect(refresh).toHaveFocus();
+  expect(refresh).toHaveAttribute("aria-disabled", "true");
+  expect(getPlanQuotas).toHaveBeenCalledTimes(2);
+  act(() => complete(emptyReport));
+  await waitFor(() => expect(refresh).toHaveAttribute("aria-busy", "false"));
+  expect(refresh).toHaveFocus();
+});
+
+it("discards a slow range response when the controls have already changed again", async () => {
+  let resolveWeek!: (value: ReturnType<typeof dashboard>) => void;
+  const week = new Promise<ReturnType<typeof dashboard>>((resolve) => { resolveWeek = resolve; });
+  vi.mocked(getUsageDashboard).mockReset()
+    .mockResolvedValueOnce(dashboard("today-model"))
+    .mockReturnValueOnce(week)
+    .mockResolvedValueOnce(dashboard("month-model"));
+  vi.mocked(getLocalUsageSources).mockResolvedValue([]);
+  vi.mocked(getPlanQuotas).mockResolvedValue({ accounts: [], grok_plan_linked: false });
+  vi.mocked(getAgentBudgets).mockResolvedValue([]);
+  vi.mocked(listAgentRegistry).mockResolvedValue([]);
+  render(<UsageWorkspace onOpenManagement={vi.fn()} />);
+  await screen.findByText("today-model");
+
+  fireEvent.click(screen.getByRole("button", { name: "近 7 天" }));
+  expect(screen.queryByText("today-model")).not.toBeInTheDocument();
+  fireEvent.click(screen.getByRole("button", { name: "近 30 天" }));
+  await act(async () => resolveWeek(dashboard("week-model")));
+  expect(screen.queryByText("week-model")).not.toBeInTheDocument();
+  expect(await screen.findByText("month-model")).toBeVisible();
+  expect(getUsageDashboard).toHaveBeenLastCalledWith(expect.objectContaining({ since: "calendar-30d" }));
+});
+
+it("keeps keyboard focus on the selected grouping while a new report loads", async () => {
+  let resolveStatus!: (value: ReturnType<typeof dashboard>) => void;
+  const statusReport = new Promise<ReturnType<typeof dashboard>>((resolve) => { resolveStatus = resolve; });
+  vi.mocked(getUsageDashboard).mockReset()
+    .mockResolvedValueOnce(dashboard("model-ranking"))
+    .mockReturnValueOnce(statusReport);
+  vi.mocked(getLocalUsageSources).mockResolvedValue([]);
+  vi.mocked(getPlanQuotas).mockResolvedValue({ accounts: [], grok_plan_linked: false });
+  vi.mocked(getAgentBudgets).mockResolvedValue([]);
+  vi.mocked(listAgentRegistry).mockResolvedValue([]);
+  render(<UsageWorkspace onOpenManagement={vi.fn()} />);
+  await screen.findByText("model-ranking");
+
+  const modelTab = screen.getByRole("tab", { name: "模型" });
+  const statusTab = screen.getByRole("tab", { name: "状态" });
+  act(() => modelTab.focus());
+  await userEvent.keyboard("{ArrowRight}");
+  expect(statusTab).toHaveFocus();
+  expect(screen.queryByText("model-ranking")).not.toBeInTheDocument();
+  const report = dashboard("200");
+  await act(async () => resolveStatus({ ...report, usage: { ...report.usage, by: "status" } }));
+  expect(await screen.findByRole("cell", { name: "200" })).toBeVisible();
+  expect(statusTab).toHaveFocus();
+});
+
+it("preserves quota percentages when reset and reading dates exceed the JavaScript Date range", async () => {
+  vi.mocked(getUsageDashboard).mockReset().mockResolvedValue(dashboard("safe-model"));
+  vi.mocked(getLocalUsageSources).mockResolvedValue([]);
+  vi.mocked(getAgentBudgets).mockResolvedValue([]);
+  vi.mocked(listAgentRegistry).mockResolvedValue([]);
+  vi.mocked(getPlanQuotas).mockResolvedValue({
+    accounts: [plan({
+      checked_at_ms: 10_000_000_000_000_000,
+      windows: [{ label: "5h", remaining_percent: 72, reset_at_ms: 10_000_000_000_000_000 }],
+    })],
+    grok_plan_linked: false,
+  });
+  render(<UsageWorkspace onOpenManagement={vi.fn()} />);
+  expect(await screen.findByText("safe-model")).toBeVisible();
+  expect(await screen.findByText("72%")).toBeVisible();
+  expect(screen.queryByText(/重置|最后读数/)).not.toBeInTheDocument();
+  fireEvent.click(screen.getByRole("button", { name: "查看 Codex 额度详情" }));
+  expect(within(screen.getByRole("dialog")).getByText("72%")).toBeVisible();
 });
 
 it("requests a calendar week and keeps local usage off until the selected client is enabled", async () => {

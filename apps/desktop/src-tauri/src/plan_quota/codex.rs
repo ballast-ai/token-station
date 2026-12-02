@@ -166,7 +166,10 @@ fn exchange(
         input,
         &json!({
             "method": "initialize", "id": 1,
-            "params": {"clientInfo":{"name":"token_station","version":env!("CARGO_PKG_VERSION")}}
+            "params": {
+                "clientInfo":{"name":"token_station","version":env!("CARGO_PKG_VERSION")},
+                "capabilities":{"experimentalApi":true}
+            }
         }),
     )?;
     result(output, 1, deadline)?;
@@ -184,24 +187,138 @@ fn exchange(
             _ => return None,
         },
     }
-    send(input, &json!({"method":"account/rateLimits/read","id":3}))?;
-    let usage = result(output, 3, deadline).unwrap_or_default();
+    let usage = send(input, &json!({"method":"account/rateLimits/read","id":3}))
+        .and_then(|()| result(output, 3, deadline))
+        .unwrap_or_default();
+    let account_id = stable_account_id(&account, &usage).map(str::to_owned);
+    let windows = if account_id.is_some() {
+        codex_windows(&usage)
+    } else {
+        vec![]
+    };
     Some(NativeProbe::Ready(CodexReading {
-        account_id: clean_text(&usage["accountId"]).map(str::to_owned),
+        account_id,
         user_id: clean_text(&account["userId"]).map(str::to_owned),
         email: clean_text(&account["account"]["email"]).map(str::to_owned),
         workspace_name: clean_text(&account["account"]["workspaceName"]).map(str::to_owned),
         reading: Reading {
             observed_at_ms: now_ms(),
-            windows: codex_windows(&usage),
+            windows,
             stale: false,
         },
     }))
 }
 
+fn stable_account_id<'a>(account: &'a Value, usage: &'a Value) -> Option<&'a str> {
+    // workspaceRouting is the active account identity in the app-server protocol.
+    // Older clients omit it and may supply a legacy alias or an ID on the usage
+    // response. A malformed descriptor or conflicting IDs cannot identify a workspace.
+    let workspace_id = match account.get("workspaceRouting") {
+        None | Some(Value::Null) => &Value::Null,
+        Some(descriptor) => descriptor
+            .get("chatgptAccountId")
+            .filter(|id| !id.is_null())?,
+    };
+    let ids = [
+        workspace_id,
+        &account["accountId"],
+        &account["account"]["accountId"],
+        &usage["accountId"],
+    ];
+    let mut known = None;
+    for value in ids.into_iter().filter(|value| !value.is_null()) {
+        let id = clean_text(value).filter(|id| !id.chars().any(char::is_whitespace))?;
+        match known {
+            Some(previous) if previous != id => return None,
+            None => known = Some(id),
+            _ => {}
+        }
+    }
+    known
+}
+
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn app_server_uses_stable_account_identity_and_rejects_an_ambiguous_reading() {
+        const FIXTURE: &str = r#"
+read -r line
+printf '%s\n' '{"id":1,"result":{}}'
+read -r line
+read -r line
+printf '%s\n' "$1"
+read -r line
+printf '%s\n' "$2"
+"#;
+        let fixture = |account, usage| {
+            let mut command = Command::new("/bin/sh");
+            command
+                .args(["-c", FIXTURE, "fixture", account, usage])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped());
+            let Some(NativeProbe::Ready(reading)) = run(command) else {
+                panic!("Expected a signed-in Codex account");
+            };
+            reading
+        };
+        let identified = r#"{"id":2,"result":{"requiresOpenaiAuth":true,"userId":"same-user","account":{"type":"chatgpt","email":"fixture@example.invalid","planType":"business","workspaceName":"Team"},"workspaceRouting":{"accountRoutingOverride":"NO_CONSTRAINT","backendOrigin":"https://chatgpt.com","chatgptAccountId":"workspace-a"}}}"#;
+        let legacy = r#"{"id":2,"result":{"requiresOpenaiAuth":true,"userId":"same-user","account":{"type":"chatgpt","email":"fixture@example.invalid","planType":"business","workspaceName":"Team"},"workspaceRouting":null}}"#;
+        let legacy_top =
+            r#"{"id":2,"result":{"accountId":"workspace-a","account":{"type":"chatgpt"}}}"#;
+        let legacy_nested =
+            r#"{"id":2,"result":{"account":{"type":"chatgpt","accountId":"workspace-a"}}}"#;
+        let invalid_routing = r#"{"id":2,"result":{"accountId":"workspace-b","account":{"type":"chatgpt"},"workspaceRouting":{}}}"#;
+        let ambiguous_alias = r#"{"id":2,"result":{"accountId":"workspace-b","account":{"type":"chatgpt"},"workspaceRouting":{"accountRoutingOverride":"NO_CONSTRAINT","backendOrigin":"https://chatgpt.com","chatgptAccountId":"workspace-a"}}}"#;
+        let without_id = r#"{"id":3,"result":{"rateLimits":{"primary":{"usedPercent":25}}}}"#;
+        let fallback = r#"{"id":3,"result":{"accountId":"workspace-b","rateLimits":{"primary":{"usedPercent":25}}}}"#;
+        let failure = r#"{"id":3,"error":{"message":"Temporary usage failure"}}"#;
+
+        for account in [identified, legacy_top, legacy_nested] {
+            let reading = fixture(account, without_id);
+            assert_eq!(reading.account_id.as_deref(), Some("workspace-a"));
+            assert_eq!(reading.reading.windows.len(), 1);
+        }
+
+        let reading = fixture(identified, failure);
+        assert_eq!(reading.account_id.as_deref(), Some("workspace-a"));
+        assert!(reading.reading.windows.is_empty());
+
+        let reading = fixture(legacy, fallback);
+        assert_eq!(reading.account_id.as_deref(), Some("workspace-b"));
+        assert_eq!(reading.reading.windows.len(), 1);
+
+        for reading in [
+            fixture(legacy, without_id),
+            fixture(identified, fallback),
+            fixture(invalid_routing, fallback),
+            fixture(ambiguous_alias, fallback),
+        ] {
+            assert!(reading.account_id.is_none());
+            assert!(reading.reading.windows.is_empty());
+        }
+
+        let mut cached = Some(fixture(identified, without_id));
+        let update = |cached: &mut Option<CodexReading>, reading| {
+            super::super::update_native(
+                cached,
+                NativeProbe::Ready(reading),
+                |native| &mut native.reading,
+                super::super::same_codex_account,
+            );
+        };
+        update(&mut cached, fixture(identified, failure));
+        let current = cached.as_ref().unwrap();
+        assert_eq!(current.account_id.as_deref(), Some("workspace-a"));
+        assert!(current.reading.stale);
+        assert_eq!(current.reading.windows.len(), 1);
+
+        update(&mut cached, fixture(identified, fallback));
+        let current = cached.as_ref().unwrap();
+        assert!(current.account_id.is_none());
+        assert!(current.reading.windows.is_empty());
+    }
 
     #[test]
     fn app_server_distinguishes_signed_out_from_a_failed_account_read() {
@@ -242,6 +359,7 @@ printf '%s\n' "$1"
         const FIXTURE: &str = r#"
 read -r line
 case "$line" in *'"method":"initialize"'*) ;; *) exit 1;; esac
+case "$line" in *'"experimentalApi":true'*) ;; *) exit 1;; esac
 printf '%s\n' '{"id":1,"result":{}}'
 read -r line
 case "$line" in *'"method":"initialized"'*) ;; *) exit 1;; esac
