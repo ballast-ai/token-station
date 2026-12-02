@@ -539,6 +539,7 @@ export default function Stats({ onBack, embedded = false, onOpenManagement, prov
             {nativeSources != null && <>
               <CompactCombobox
                 ariaLabel={copy("Usage source", "用量来源", "用量來源", "使用量の取得元")}
+                minMenuWidth={176}
                 value={source}
                 options={[
                   { value: "combined", label: copy("All sources", "全部来源", "全部來源", "すべての取得元") },
